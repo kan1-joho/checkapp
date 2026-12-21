@@ -31,7 +31,7 @@ label{display:flex;align-items:center;gap:8px;min-height:44px}input[type=checkbo
 table.prev{border-collapse:collapse;width:100%;font-size:14px}table.prev td,table.prev th{border:1px solid var(--line);padding:4px 6px;text-align:left;vertical-align:top}table.prev tr.error{background:#fde8e6}table.prev tr.dup_name{background:#fff6dc}
 [hidden]{display:none!important}
 </style></head><body>
-<header><div id="who"></div><div id="now"></div><b id="save"></b><small id="build" style="opacity:.7">build 2B-2（1ファイル版）· src:199cb1b1 · 確認用DB:kyudo-hit-position-check-2b2</small></header>
+<header><div id="who"></div><div id="now"></div><b id="save"></b><small id="build" style="opacity:.7">build 2B-3（1ファイル版）· src:7be1d073 · 確認用DB:kyudo-hit-position-check-2b2</small></header>
 <nav id="tabs"><button id="tabRec" class="tab on">記録</button><button id="tabRoster" class="tab">部員管理</button></nav>
 <div id="pbar" hidden></div>
 <div id="banner" hidden></div>
@@ -39,6 +39,7 @@ table.prev{border-collapse:collapse;width:100%;font-size:14px}table.prev td,tabl
 <div id="empty" hidden></div>
 <div id="rescueCard" class="card" hidden><button id="rescueBtn">練習一覧を開く</button><div class="note">記録はできません。練習の一覧から、別の練習を始める・再開する、または問題のある練習の指定を解除できます。データは変更しません</div></div>
 <section id="listView" hidden></section>
+<section id="viewerView" hidden></section>
 <main id="recView">
 <div id="stage"><svg id="target" role="img" aria-label="的。タップで着弾位置を記録"></svg><div id="msg" role="status" aria-live="polite"></div></div>
 <aside>
@@ -1280,6 +1281,50 @@ async function readShotExportData(db) {
   return { shots: s.result, members: m.result, practices: practiceValuesFromMeta(pm.result) }; // キーと値の整合性を確認する。壊れたメタデータは除外せず ShotCsvError（CSV出力の拒否）
 }
 
+// ---- STEP 2-B2-2b-2: 閲覧用の読み取り（読み取り専用。readonly のトランザクションだけを使い、書き込み・削除・DB構造の変更はしない） ----
+// 閲覧の失敗。code: practice_missing（練習が見つからない）／ practice_invalid（練習情報を読めない）／ inconsistent（進行情報と射の記録が一致しない等。要確認）
+class ViewReadError extends Error { constructor(code, msg, detail) { super(msg); this.name = 'ViewReadError'; this.code = code; this.detail = detail || null; } }
+const vrCmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+
+// 1つの練習の全立を、1つの readonly トランザクションで読む（複数の立を同じ時点のデータとして扱うため）。名簿・activePractice も同じトランザクションで読む
+// 検査は loadPracticeState・loadRoundShots と同じ（practiceShapeOk → inspectPractice）。壊れた練習は読まずに ViewReadError にする（補わない・黙って除外しない）
+// 戻り値: { kind: 'practice_view', practiceId, mode, memberId, date, startedAt, endedAt, held, ended, isActive, membersKnown, rounds, roster }
+//   rounds[]: 第1立〜現在の立。{ round, members, shots, unexpectedShots }（loadRoundShots と同じ並び・同じ意味。members が null のときは、部員構成が不明なB1形式）
+async function readPracticeView(db, practiceId) {
+  if (!validPracticeId(practiceId)) throw new TypeError(`練習IDが不正です: ${practiceId}`);
+  const tx = db.transaction(['meta', 'shots', 'members'], 'readonly'), meta = tx.objectStore('meta');
+  const act = meta.get(ACTIVE_KEY), rec = meta.get(practiceKey(practiceId)), sh = tx.objectStore('shots').getAll(), mm = tx.objectStore('members').getAll();
+  await done(tx);
+  const p = rec.result && rec.result.value;
+  if (!rec.result) throw new ViewReadError('practice_missing', '練習が見つかりません');
+  if (!practiceShapeOk(p, practiceId)) throw new ViewReadError('practice_invalid', '練習情報を正しく読み取れません');
+  const rows = sh.result.filter(r => belongsTo(r, practiceId)), bad = inspectPractice(p, rows);
+  if (bad) throw new ViewReadError('inconsistent', '練習の進行情報と射の記録が一致しません', bad);
+  const cur = cursorOf(p); // 検査済み（1以上の整数）
+  if (p.mode === MODE_PERSONAL_SERIES && (typeof p.memberId !== 'string' || !p.memberId)) throw new ViewReadError('practice_invalid', '練習情報を正しく読み取れません', { reason: 'member_id_invalid' });
+  const rounds = [];
+  for (let round = 1; round <= cur; round++) {
+    const members = p.mode === MODE_PERSONAL_SERIES ? [p.memberId] : hasRoundMembers(p) ? [...p.roundMembers[String(round)]] : null; // 検査済み
+    const inRound = rows.filter(r => r && r.sessionId === practiceId && r.round === round), order = members && new Map(members.map((m, i) => [m, i]));
+    const cmp = (a, b) => (order ? (order.get(a.memberId) - order.get(b.memberId)) : vrCmp(a.memberId, b.memberId)) || a.shotIndex - b.shotIndex;
+    rounds.push({
+      round, members,
+      shots: (members ? inRound.filter(r => order.has(r.memberId)) : inRound).sort(cmp),
+      unexpectedShots: members ? inRound.filter(r => !order.has(r.memberId)).sort((a, b) => vrCmp(a.memberId, b.memberId) || a.shotIndex - b.shotIndex) : [],
+    });
+  }
+  const aid = act.result && act.result.value && act.result.value.id;
+  return { kind: 'practice_view', practiceId, mode: p.mode, memberId: p.memberId ?? null, date: p.date, startedAt: p.startedAt, endedAt: p.endedAt ?? null, held: heldOf(p), ended: p.endedAt != null, isActive: aid === practiceId, membersKnown: rounds.every(x => x.members !== null), rounds, roster: mm.result };
+}
+
+// 旧データ（test-session）の射と、名簿を読む。CSV用の readShotExportData とは別の関数（練習メタデータが壊れていても読める）。射の検査・並べ替えはしない（画面側で、範囲外の射などを別に扱う）
+async function readLegacyView(db) {
+  const tx = db.transaction(['shots', 'members'], 'readonly');
+  const sh = tx.objectStore('shots').getAll(), mm = tx.objectStore('members').getAll();
+  await done(tx);
+  return { kind: 'legacy_view', shots: sh.result.filter(r => belongsTo(r, LEGACY_PRACTICE_ID)), roster: mm.result };
+}
+
 // ---- roster-view.js ----
 // 部員管理画面。氏名などの利用者入力はすべて textContent / value で扱い、innerHTML には入れない
 function createRosterView({ doc, root, ops, getState }) {
@@ -1459,7 +1504,7 @@ function createOverlay({ doc, inertRoots = [] }) {
 
 // ---- practice-list-view.js ----
 // STEP 2-B2-2b-1b: 練習の一覧画面（通常の一覧／退避用の一覧）の描画。DOM だけを扱い、DB・保存処理・画面の状態には一切触れない
-// 操作は onAction({ type, practiceId? }) で app.js に返す。type: start / back / resume / end / release / csv
+// 操作は onAction({ type, practiceId? }) で app.js に返す。type: start / back / resume / end / release / csv / view（記録を見る）/ legacyView（旧データを見る）/ legacyRetry
 // 文言は textContent で入れる（部員名・練習IDなどをHTMLとして解釈しない）
 const STATUS_TEXT = { active: '記録中', suspended: '中断中', ended: '終了', invalid: '要確認' };
 
@@ -1473,7 +1518,7 @@ const LIST_CSS = `#listView{display:grid;gap:10px;padding:8px 12px;max-width:900
 function createListView({ doc, root, onAction }) {
   const el = (tag, cls, text) => { const e = doc.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
   const btn = (text, type, practiceId, disabled, id) => { const b = el('button', '', text); b.type = 'button'; if (id) b.id = id; b.disabled = !!disabled; b.onclick = () => { if (!b.disabled) onAction({ type, ...(practiceId ? { practiceId } : {}) }); }; return b; };
-  // model: { disabled, rescue: null | { title, detail, canRelease }, rows: [{ practiceId, title, detail, status, actions: [{ type, label }] }], start: { disabled, hint }, csvDisabled, notice }
+  // model: { disabled, rescue: null | { title, detail, canRelease }, rows: [{ practiceId, title, detail, status, actions: [{ type, label }] }], legacy: null | { state: 'present' | 'error', error? }, start: { disabled, hint }, csvDisabled, notice }
   function render(model) {
     if (!doc.getElementById('listStyle')) { const st = doc.createElement('style'); st.id = 'listStyle'; st.textContent = LIST_CSS; doc.head.appendChild(st); }
     root.textContent = '';
@@ -1495,12 +1540,208 @@ function createListView({ doc, root, onAction }) {
       row.appendChild(bs); row.dataset.practiceId = r.practiceId || ''; lc.appendChild(row);
     }
     root.appendChild(lc);
+    if (model.legacy) { // 旧データ（test-session）の閲覧の入口。一覧の下に置く
+      const gc = el('div', 'card');
+      if (model.legacy.state === 'error') { gc.appendChild(el('p', 'note', `旧データの有無を確認できませんでした（${model.legacy.error}）`)); gc.appendChild(btn('再試行', 'legacyRetry', null, model.disabled, 'legacyRetryBtn')); }
+      gc.appendChild(btn('旧データを見る（閲覧のみ）', 'legacyView', null, model.disabled, 'legacyViewBtn'));
+      gc.appendChild(el('div', 'note', '旧データの記録を表示します。新しい記録には使いません')); root.appendChild(gc);
+    }
     const sc = el('div', 'card'); sc.appendChild(btn('新しい練習を始める', 'start', null, model.disabled || model.start.disabled, 'startBtn'));
     sc.appendChild(el('div', 'note', model.start.hint)); root.appendChild(sc);
     const cc = el('div', 'card'); cc.appendChild(btn('射記録CSVを書き出す', 'csv', null, model.disabled || model.csvDisabled, 'listShotCsv'));
     cc.appendChild(el('div', 'note', '保存済みの射記録（旧データ・非表示の部員も含む）を、表計算ソフトで開けるCSVにします。画面の内容は変わりません')); root.appendChild(cc);
   }
   return { render };
+}
+
+// ---- practice-viewer.js ----
+// STEP 2-B2-2b-2: 記録の閲覧画面（読み取り専用）。終了済み・中断中の練習と、旧データ（test-session）を表示する
+// 読み取りは shot-export.js の readPracticeView / readLegacyView（readonly の1トランザクション）だけを使う。このファイルは保存・変更に関わる関数を参照しない（テストで静的に確認する）
+// 文言は textContent で入れる（部員名・IDをHTMLとして解釈しない）。氏名は、読み取った時点の現在の名簿のもの（記録した時点の氏名ではない）
+
+// ---- 判定と集計（純粋関数） ----
+// 射の判定: hit（的中）／ miss（外れ。位置不明の外れを含む）／ unknown（判定できない。集計に含めない）／ none（未記録。外れにも分母にも数えない）
+const pvJudge = r => !r ? 'none' : r.status === 'located' ? (Number.isFinite(r.x) && Number.isFinite(r.y) ? (isHit(r.x, r.y) ? 'hit' : 'miss') : 'unknown') : r.status === 'unlocated_miss' ? 'miss' : 'unknown';
+const PV_SYMBOL = { hit: '◯', miss: '×', unknown: '？', none: '－' };
+// 記録済み（hit・miss）の射数と的中数。unknown は別に数え、分母に含めない
+function pvTally(shots) {
+  const t = { recorded: 0, hits: 0, unknown: 0 };
+  for (const r of shots) { const j = pvJudge(r); if (j === 'hit') { t.recorded++; t.hits++; } else if (j === 'miss') t.recorded++; else if (j === 'unknown') t.unknown++; }
+  return t;
+}
+const pvRate = t => t.recorded ? `${(t.hits / t.recorded * 100).toFixed(1)}%` : '－';
+const pvStatText = t => (t.recorded ? `${t.recorded}射${t.hits}中` : '記録なし') + `　的中率 ${pvRate(t)}` + (t.unknown ? `　？${t.unknown}件（集計に含めません）` : '');
+const pvAdd = (a, b) => ({ recorded: a.recorded + b.recorded, hits: a.hits + b.hits, unknown: a.unknown + b.unknown });
+
+function pvCell(r, index) {
+  const j = pvJudge(r);
+  const coord = j === 'none' ? '未記録' : r.status === 'unlocated_miss' ? '位置不明' : j === 'unknown' ? (r.status === 'located' ? '座標を判定できません' : '状態を判定できません') : `x ${numCell(r.x)}　y ${numCell(r.y)}`;
+  return { n: index + 1, sym: PV_SYMBOL[j], judge: j, coord };
+}
+const pvLabelOf = (byId, id, withId) => { const m = byId.get(id); return m ? (withId ? `${m.name}（ID: ${id}）` : m.name) : `${id}（名簿にありません）`; };
+
+// 練習の表示用データ。data: readPracticeView の結果。round: 表示する立
+function pvPracticeModel(data, round) {
+  const byId = new Map(data.roster.map(m => [m.id, m])), withId = !data.membersKnown; // 部員構成が不明（B1形式）のときは、部員IDも併記する
+  const label = id => pvLabelOf(byId, id, withId), idsOf = r => r.members || [...new Set(r.shots.map(s => s.memberId))];
+  const per = new Map(), order = [];
+  let total = { recorded: 0, hits: 0, unknown: 0 };
+  for (const r of data.rounds) {
+    for (const id of idsOf(r)) if (!per.has(id)) { per.set(id, []); order.push(id); }
+    for (const s of r.shots) per.get(s.memberId).push(s); // 部員構成にない射（unexpectedShots）は含めない
+  }
+  const members = order.map(id => ({ id, label: label(id), tally: pvTally(per.get(id)) }));
+  for (const m of members) total = pvAdd(total, m.tally);
+  const rd = data.rounds.find(x => x.round === round) || data.rounds[data.rounds.length - 1], known = rd.members !== null;
+  const rm = idsOf(rd).map(id => {
+    const recs = rd.shots.filter(s => s.memberId === id);
+    const cells = known ? Array.from({ length: SHOTS }, (_, i) => pvCell(recs.find(s => s.shotIndex === i) || null, i)) : recs.map(s => pvCell(s, s.shotIndex)); // 予定射数が不明なときは、記録のある射だけ（空の射を補わない）
+    return { id, label: label(id), cells, tally: pvTally(recs) };
+  });
+  return {
+    total, members, round: rd.round, known, roundMembers: rm, roundTotal: pvTally(rd.shots),
+    unexpected: rd.unexpectedShots.map(s => ({ label: label(s.memberId), ...pvCell(s, s.shotIndex) })),
+  };
+}
+
+// 旧データの表示用データ。data: readLegacyView の結果。並び: 有効部員（名簿順）→ 非表示部員 → 名簿にないID（buildShotCsv と同じ）。各部員の中は射番号順
+// 通常の射として扱うのは、有効な部員ID・0〜3の整数の射番号で、同じ組み合わせの記録が1件だけのもの。それ以外は、通常の射と混ぜず別枠に表示し、集計に含めない
+//   異常の種類（reasons）: member_id（部員IDがない・文字列でない）／ shot_index（射番号が整数でない・0〜3の範囲外）／ duplicate（有効な部員ID・射番号の組み合わせが複数件）。部員IDと射番号がともに不正なら両方
+//   重複は、そのグループの全件を別枠に出す（先着の1件だけを採用しない）。不正な部員IDの記録は、別の部員の記録として扱わない
+const pvMemberIdOk = r => typeof r.memberId === 'string' && !!r.memberId;
+const pvShotIndexOk = r => Number.isInteger(r.shotIndex) && r.shotIndex >= 0 && r.shotIndex < SHOTS;
+const PV_WHY_ID = '部員IDが不正です（ないか、文字列ではありません）';
+const pvIndexWhy = r => Number.isInteger(r.shotIndex) ? '射番号が0〜3の範囲外です' : '射番号が整数ではありません';
+const pvIndexText = r => Number.isInteger(r.shotIndex) ? `射番号 ${r.shotIndex}` : `射番号 ${typeof r.shotIndex === 'number' ? r.shotIndex : `（${typeof r.shotIndex === 'string' ? `“${r.shotIndex}”` : '数値ではありません'}）`}`;
+function pvLegacyModel(data) {
+  const byId = new Map(data.roster.map(m => [m.id, m])), groups = new Map();
+  for (const r of data.shots) if (pvMemberIdOk(r) && pvShotIndexOk(r)) { const k = `${r.memberId}\u0000${r.shotIndex}`; groups.set(k, (groups.get(k) || 0) + 1); }
+  const slots = new Map(), odd = [];
+  for (const r of data.shots) { // 入力の順に、通常の射か別枠かを決める（別枠の並びも入力の順）
+    const okId = pvMemberIdOk(r), okIdx = pvShotIndexOk(r);
+    if (!okId || !okIdx) {
+      const reasons = [], why = [];
+      if (!okId) { reasons.push('member_id'); why.push(PV_WHY_ID); }
+      if (!okIdx) { reasons.push('shot_index'); why.push(pvIndexWhy(r)); }
+      odd.push({ r, reasons, why: why.join('／') }); continue;
+    }
+    const n = groups.get(`${r.memberId}\u0000${r.shotIndex}`);
+    if (n > 1) { odd.push({ r, reasons: ['duplicate'], why: `同じ部員・同じ射番号の記録が複数あります（${n}件。すべて集計に含めません）` }); continue; }
+    if (!slots.has(r.memberId)) slots.set(r.memberId, new Array(SHOTS).fill(null));
+    slots.get(r.memberId)[r.shotIndex] = r;
+  }
+  const ids = [...slots.keys()], first = sortActive(data.roster.slice()).concat(sortHidden(data.roster.slice())).map(m => m.id).filter(id => slots.has(id));
+  const orphans = ids.filter(id => !byId.has(id)).sort(), rest = ids.filter(id => byId.has(id) && !first.includes(id)).sort();
+  const members = first.concat(rest, orphans).map(id => ({ id, label: pvLabelOf(byId, id, false), cells: slots.get(id).map((r, i) => pvCell(r, i)), tally: pvTally(slots.get(id).filter(Boolean)) }));
+  let total = { recorded: 0, hits: 0, unknown: 0 }; for (const m of members) total = pvAdd(total, m.tally);
+  const oddLabel = r => pvMemberIdOk(r) ? pvLabelOf(byId, r.memberId, false) : r.memberId === undefined || r.memberId === null || r.memberId === '' ? '（部員IDなし）' : '（部員IDが不正）';
+  return { members, total, odd: odd.map(({ r, reasons, why }) => ({ label: oddLabel(r), reasons, why, ...pvCell(r, pvShotIndexOk(r) ? r.shotIndex : -1), shotText: pvIndexText(r) })) };
+}
+
+// ---- 画面 ----
+const PV_CSS = `#viewerView{display:grid;gap:10px;padding:8px 12px;max-width:900px;margin:0 auto}#viewerView[hidden]{display:none}
+#viewerView h2{margin:0;font-size:18px}#viewerView .pvh{display:flex;gap:8px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+#viewerView button,#viewerView select{min-height:44px}#viewerView .pvrounds{display:flex;gap:6px;flex-wrap:wrap}#viewerView .pvrounds button[aria-pressed="true"]{background:var(--ink);color:#fff}
+#viewerView .pvwarn{border:1px solid var(--warn);background:#fff6f5;padding:8px;border-radius:8px;white-space:pre-line}#viewerView .pvnote{color:var(--sub);font-size:14px;white-space:pre-line}
+#viewerView .pvm{border-top:1px solid var(--line);padding-top:8px}#viewerView .pvm:first-child{border-top:0;padding-top:0}#viewerView .pvn{font-weight:700}
+#viewerView .pvcells{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:6px;margin-top:4px}#viewerView .pvc{border:1px solid var(--line);border-radius:8px;padding:4px 8px}
+#viewerView .pvs{font-size:20px;font-weight:700}#viewerView .pvx{font-size:13px;color:var(--sub);word-break:break-all}`;
+const PV_MODE = m => m === MODE_PERSONAL_SERIES ? '個人連続記録' : '部員順記録';
+const PV_LOST = '保存領域との接続が閉じられているため、更新できません。表示は取得済みの内容のままです。ページを再読み込みしてください。';
+const PV_NAME_NOTE = '氏名は、読み取った時点の現在の名簿のものです（記録した時点の氏名ではありません）。';
+const pvTime = ms => { const d = new Date(ms), p = n => String(n).padStart(2, '0'); return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
+
+// opts: { doc, root, getDb, canFetch, timed, now, onBack, onClosed }
+//   getDb: 現在のDB接続 ／ canFetch: 読み取りできる状態か ／ timed: 読み取りの待ち時間の制限（省略時はそのまま）／ onBack: 一覧へ戻る ／ onClosed(理由): 対象が閲覧できない状態になったので閲覧を終えた
+function createViewer({ doc, root, getDb, canFetch = () => true, timed = p => p, now = () => Date.now(), onBack, onClosed }) {
+  let st = null, gen = 0;
+  const el = (tag, cls, text) => { const e = doc.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+  const btn = (text, fn, o = {}) => { const b = el('button', '', text); b.type = 'button'; if (o.id) b.id = o.id; b.disabled = !!o.disabled; if (o.pressed !== undefined) b.setAttribute('aria-pressed', String(o.pressed)); b.onclick = () => { if (!b.disabled) fn(); }; return b; };
+  const card = () => el('div', 'card');
+  const cellsEl = cells => { const g = el('div', 'pvcells'); for (const c of cells) { const x = el('div', 'pvc'); x.appendChild(el('div', '', c.head || `${c.n}射目`)); x.appendChild(el('div', 'pvs', c.sym)); x.appendChild(el('div', 'pvx', c.coord)); g.appendChild(x); } return g; };
+  const memberEl = m => { const d = el('div', 'pvm'); d.appendChild(el('div', 'pvn', m.label)); if (m.tally) d.appendChild(el('div', 'pvnote', pvStatText(m.tally))); if (m.cells) d.appendChild(cellsEl(m.cells)); return d; };
+
+  function closeWith(msg) { const had = st; st = null; gen++; root.textContent = ''; if (had && onClosed) onClosed(msg); }
+  const lost = () => !getDb() || !canFetch(); // 接続が閉じられている（別のタブが保存領域を更新した）。解除されないので、再読み込みが必要
+  async function load() {
+    if (!st) return;
+    if (lost()) { st.loading = false; st.error = ''; render(); return; } // 読み取りを試みない（新しいトランザクションを作らない）
+    const my = ++gen; st.loading = true; st.error = ''; render();
+    let closed = false;
+    try {
+      const db = getDb(); if (!db || !canFetch()) throw new Error('保存領域を使えないため、読み取れません');
+      const data = await timed(st.kind === 'legacy' ? readLegacyView(db) : readPracticeView(db, st.practiceId));
+      if (my !== gen || !st) { closed = true; return; }
+      if (data.kind === 'practice_view') {
+        if (data.isActive) { closed = true; return closeWith('この練習は記録中になったため、閲覧を終了しました'); }
+        const prev = st.data;
+        st.notice = prev && (prev.held.cursorRound !== data.held.cursorRound || prev.held.rev !== data.held.rev || prev.ended !== data.ended)
+          ? (data.ended && !prev.ended ? '別の画面でこの練習が終了されました。表示を更新しました' : '別の画面で練習が更新されました。練習情報と立の選択肢を更新しました') : '';
+        if (st.round === null || !data.rounds.some(r => r.round === st.round)) st.round = data.rounds[data.rounds.length - 1].round;
+      }
+      st.data = data; st.fetchedAt = now();
+    } catch (e) {
+      if (my !== gen || !st) { closed = true; return; }
+      if (e instanceof ViewReadError) { closed = true; return closeWith(e.code === 'inconsistent' ? 'この練習が「要確認」の状態のため、閲覧を終了しました（データは変更していません）' : e.code === 'practice_missing' ? 'この練習が見つからないため、閲覧を終了しました' : 'この練習の情報を読み取れないため、閲覧を終了しました（データは変更していません）'); }
+      st.error = `読み取れませんでした（${(e && e.message) || '原因不明'}）。${st.data ? '表示は前回取得した内容のままです。' : ''}`;
+    } finally { if (!closed && my === gen && st) { st.loading = false; render(); } }
+  }
+  const live = () => !!st && st.kind === 'practice' && !!st.data && !st.data.ended; // 中断中の練習だけ、再取得する（終了済みの練習・旧データは取得済みの内容を使う）
+  function selectRound(n) { if (!st || st.round === n) return; st.round = n; if (live() || !st.data) load(); else render(); } // 立の切り替え: 中断中の練習は再取得する
+
+  function render() {
+    root.textContent = '';
+    if (!st) return;
+    if (!doc.getElementById('viewerStyle')) { const s = doc.createElement('style'); s.id = 'viewerStyle'; s.textContent = PV_CSS; doc.head.appendChild(s); }
+    const head = card(), top = el('div', 'pvh'), legacy = st.kind === 'legacy', d = st.data;
+    top.appendChild(el('h2', '', legacy ? '旧データの記録（閲覧のみ）' : '記録を見る（閲覧のみ）')); top.appendChild(btn('練習の一覧へ戻る', () => { if (onBack) onBack(); }, { id: 'pvBack' })); head.appendChild(top);
+    if (lost()) { const w = el('p', 'pvwarn', PV_LOST); w.id = 'pvLost'; head.appendChild(w); } // 再試行は出さない（押しても読めない）
+    if (st.error) { head.appendChild(el('p', 'pvwarn', st.error)); if (!lost()) head.appendChild(btn('再試行', () => load(), { id: 'pvRetry', disabled: st.loading })); } // 通常の読み取りエラーでは、再試行を出す
+    if (st.notice) head.appendChild(el('p', 'pvwarn', st.notice));
+    root.appendChild(head);
+    if (!d) { if (st.loading) root.appendChild(el('div', 'card note', '読み込み中です…')); return; }
+    if (legacy) { renderLegacy(d); return; }
+    const m = pvPracticeModel(d, st.round), info = card();
+    info.appendChild(el('div', 'pvn', `${d.date}　${PV_MODE(d.mode)}${d.mode === MODE_PERSONAL_SERIES ? `（${m.members[0] ? m.members[0].label : d.memberId}）` : ''}　第${d.rounds.length}立まで`));
+    info.appendChild(el('div', 'pvnote', d.ended ? '終了済みの練習です（記録は変更されません）' : '中断中（別の画面で記録される場合があります）'));
+    if (!d.ended) { const row = el('div', 'pvh'); row.appendChild(el('div', 'pvnote', `最終取得時刻 ${pvTime(st.fetchedAt)}${st.loading ? '（更新中…）' : ''}`)); row.appendChild(btn('表示を更新', () => load(), { id: 'pvRefresh', disabled: st.loading || !canFetch() })); info.appendChild(row); }
+    else info.appendChild(el('div', 'pvnote', `取得時刻 ${pvTime(st.fetchedAt)}`));
+    if (!d.membersKnown) info.appendChild(el('p', 'pvwarn', 'B1形式（古い形式）の記録です。立ごとの部員構成と予定射数が保存されていないため、記録のある部員・射だけを表示します（空の射は補いません）。'));
+    info.appendChild(el('div', 'pvnote', PV_NAME_NOTE)); root.appendChild(info);
+    const tot = card(); tot.appendChild(el('h2', '', '練習全体')); tot.appendChild(el('div', '', pvStatText(m.total)));
+    for (const x of m.members) { const r = el('div', 'pvm'); r.appendChild(el('span', 'pvn', x.label)); r.appendChild(el('span', 'pvnote', `　${pvStatText(x.tally)}`)); tot.appendChild(r); }
+    root.appendChild(tot);
+    const rc = card(); rc.appendChild(el('h2', '', `第${m.round}立`));
+    const nums = d.rounds.map(r => r.round), sel = el('div', 'pvrounds'); sel.id = 'pvRounds';
+    if (nums.length <= 7) for (const n of nums) sel.appendChild(btn(`第${n}立`, () => selectRound(n), { pressed: n === m.round, disabled: st.loading }));
+    else { const s = el('select'); s.id = 'pvRoundSelect'; s.setAttribute('aria-label', '立を選ぶ'); s.disabled = st.loading; for (const n of nums) { const o = el('option', '', `第${n}立`); o.value = String(n); o.selected = n === m.round; s.appendChild(o); } s.onchange = () => selectRound(+s.value); sel.appendChild(s); }
+    rc.appendChild(sel); rc.appendChild(el('div', 'pvnote', `この立の合計：${pvStatText(m.roundTotal)}`));
+    if (!m.roundMembers.length) rc.appendChild(el('p', 'pvnote', 'この立の記録はありません'));
+    for (const x of m.roundMembers) rc.appendChild(memberEl(x));
+    root.appendChild(rc);
+    if (m.unexpected.length) { const u = card(); u.appendChild(el('h2', '', '部員構成にない射（集計に含めません）')); for (const x of m.unexpected) u.appendChild(memberEl({ label: x.label, cells: [x] })); root.appendChild(u); }
+  }
+  function renderLegacy(d) {
+    const m = pvLegacyModel(d), info = card();
+    info.appendChild(el('div', 'pvnote', `旧データ（test-session）の記録です。新しい記録には使いません。取得時刻 ${pvTime(st.fetchedAt)}`)); info.appendChild(el('div', 'pvnote', PV_NAME_NOTE));
+    info.appendChild(el('div', '', `全体：${pvStatText(m.total)}`)); root.appendChild(info);
+    if (!m.members.length) root.appendChild(el('div', 'card note', '0〜3の範囲内の射の記録はありません'));
+    const c = card(); for (const x of m.members) c.appendChild(memberEl(x)); if (m.members.length) root.appendChild(c);
+    if (m.odd.length) { const u = card(); u.appendChild(el('h2', '', '通常の射と区別して表示する記録（集計に含めません）')); for (const x of m.odd) u.appendChild(memberEl({ label: x.label, cells: [{ head: x.shotText, sym: x.sym, coord: `${x.why}　${x.coord}` }] })); root.appendChild(u); }
+  }
+
+  doc.addEventListener('visibilitychange', () => { // 表示に戻ったとき、中断中の練習を再取得する（定期的な自動更新はしない）
+    if (!st || doc.visibilityState === 'hidden' || st.loading || !canFetch()) return;
+    if (live() || !st.data) load();
+  });
+  return {
+    open({ kind, practiceId }) { st = { kind, practiceId: kind === 'legacy' ? null : practiceId, data: null, round: null, fetchedAt: 0, loading: false, error: '', notice: '' }; return load(); },
+    close() { st = null; gen++; root.textContent = ''; },
+    refresh() { return load(); },
+    sync() { if (st) render(); },
+    isOpen: () => !!st,
+    state: () => st && { kind: st.kind, practiceId: st.practiceId, round: st.round, loading: st.loading, error: st.error, fetchedAt: st.fetchedAt, ended: st.data ? st.data.ended : null },
+  };
 }
 
 // ---- app.js ----
@@ -1520,7 +1761,7 @@ const changedMembers = (a, b) => { const A = JSON.parse(a || '{}'), B = JSON.par
 // 別タブがDBのバージョンを更新（versionchange）した後に表示する案内
 const LOCK_MSG = '別のタブで保存領域が更新されました。ページを再読み込みしてください。再読み込みするまで記録・部員管理は利用できません';
 const UNSUPPORTED_MSG = 'この版では新しい練習を開けません。';
-const STOP_TAIL = '記録・立送り・練習の切り替え・CSV出力は利用できません。';
+const STOP_TAIL = '記録・立送り・CSV出力は、この画面では利用できません。';
 const SHOT_REASON = { round_invalid: '立の番号が正しくない記録があります', shot_index_invalid: '射の番号が正しくない記録があります', session_mismatch: '記録が属する練習の情報が食い違っています', shot_key_mismatch: '記録の識別情報が内容と一致しない記録があります', shot_duplicate: '同じ射の記録が重複しています' };
 const STALE_HEAD = { practice_changed: 'この画面とは別の練習に切り替わっています。', cursor_changed: 'この練習の現在の立が、別の画面で変更されています。', rev_changed: 'この練習の状態が、別の画面で変更されています。', round_out_of_range: '保存先の立が、現在の立と一致しません。', round_empty: '現在の立の記録が、別の画面で変更されています。', round_mismatch: '画面の記録と、保存されている記録が一致しません。', advance_mismatch: '次の立へ進んだあとの状態が、想定と一致しません。' };
 const info = r => !r ? { t: '未入力', s: '－' } : r.status === 'unlocated_miss' ? { t: '位置不明の外れ', s: '？' } : isHit(r.x, r.y) ? { t: '的中', s: '○' } : { t: '外れ', s: '×' };
@@ -1548,6 +1789,7 @@ function startApp(env = {}) {
   let screenMode = 'list', pHeld = null, pInfo = null, busy = false, advancing = false; // 画面の種類: list（通常の練習一覧）／ rescue（退避用の一覧。記録できない）／ practice（練習。現在の立だけ）。旧データ（test-session）の記録画面はない。pHeld: 練習の保存先 { practiceId, cursorRound, rev }。busy: 立送り・開始の処理中（操作を止める）
   let db = null, dbPending = true, syncing = false, deferred = false, blocked = false, locked = false, tab = 'rec'; // locked: この画面は保存できない（または記録してはいけない）ため、記録・部員管理・CSV出力を禁止する
   let listData = null, rescueInfo = null, listNotice = '', b1Ids = new Set(), rescueOk = false; // listData: 一覧の読み取り結果（listPractices）／ rescueInfo: 退避用の一覧の理由／ b1Ids: この版で再開できないと分かった練習 ／ rescueOk: 停止画面に「練習一覧を開く」を出してよいか
+  let viewCtx = null, legacyState = null, legacyLoading = false, lastViewCan = null; // 閲覧画面（screenMode 'view'）: viewCtx は戻り先 ／ legacyState: 旧データの有無（null=未確認 / { count } / { error }）
   let lockKind = 'versionchange', lockInfo = {}; // 種類: versionchange（別タブがDBを更新）／ stale（別の画面で練習の状態が変わった）／ inconsistent（練習の進行情報と記録が不一致）／ unsupported（この版では開けない練習）
   const inconsistentHead = i => i.code === 'member_missing' ? `この練習の部員（${(i.ids || []).join('、')}）が、名簿に見つかりません。確認が必要です。` : i.code === 'shot_invalid' ? `この練習の射の記録に、正しくないデータがあります（${SHOT_REASON[i.reason] || '内容を確認できません'}）。` : i.code === 'cursor_behind' ? `この練習の進行情報（現在の立: ${i.cursor}）と記録（最大の立: ${i.maxRound}）が一致しません。` : i.code === 'cursor_invalid' ? 'この練習の進行情報（現在の立）が正しい値ではありません。' : 'この練習の情報を正しく読み取れません。';
   const lockMsg = () => {
@@ -1562,12 +1804,13 @@ function startApp(env = {}) {
     locked = true; lockKind = kind; lockInfo = info || {}; rescueOk = !!rescue; drag = null; deferred = false; saveState = 'unavailable';
     saveReason = kind === 'stale' ? '別の画面で練習の状態が変更されました' : kind === 'inconsistent' ? ((lockInfo || {}).code === 'member_missing' ? '練習の部員を名簿で確認できません' : '練習の進行情報と記録が一致しません') : 'この版では新しい練習を開けません';
     if (db) { const d = db; db = null; try { d.close(); } catch {} }
+    if (screenMode === 'view') viewer.close(); // 閲覧中の停止: 取得を止める（画面は停止の案内に切り替わる）
     say(lockMsg(), true); render(); rosterView.render();
   }
   const inflight = new Set();
   const gate = createSaveGate(); // 保存結果の世代管理（立ごとに Store を作り直しても、古い Store の保存結果が新しい Store の保存状態を上書きしない）
   const saveCtx = () => ({ practiceId: pHeld.practiceId, round: pHeld.cursorRound, cursorRound: pHeld.cursorRound, rev: pHeld.rev }); // 保存先: 練習の現在の立（旧データへは保存しない）
-  const ov = createOverlay({ doc, inertRoots: [doc.querySelector('header'), $('tabs'), $('pbar'), $('banner'), $('empty'), $('rescueCard'), $('listView'), $('recView'), $('rosterView')] });
+  const ov = createOverlay({ doc, inertRoots: [doc.querySelector('header'), $('tabs'), $('pbar'), $('banner'), $('empty'), $('rescueCard'), $('listView'), $('viewerView'), $('recView'), $('rosterView')] });
   const uiBlocked = () => busy || ov.isOpen(); // 処理中・確認画面の表示中は、記録・部員移動などを受け付けない
 
   function makeStore(members, init) {
@@ -1626,7 +1869,10 @@ function startApp(env = {}) {
     const listing = rec && !store && (screenMode === 'list' || screenMode === 'rescue') && !!listData && !dbPending && !(locked && lockKind !== 'versionchange'); // 練習の一覧（通常／退避用）を出す
     $('recView').hidden = !(rec && store); $('listView').hidden = !listing; $('rosterView').hidden = rec;
     $('rescueCard').hidden = !(rec && !store && locked && lockKind !== 'versionchange' && rescueOk);
-    const empty = rec && !store && !listing;
+    const viewing = rec && !store && screenMode === 'view' && !dbPending && !(locked && lockKind !== 'versionchange'); // 記録の閲覧画面を出す
+    $('viewerView').hidden = !viewing;
+    const empty = rec && !store && !listing && !viewing;
+    const vc = viewing && !!db && !locked; if (vc !== lastViewCan) { lastViewCan = vc; if (viewing) viewer.sync(); } // 読み取りできるかが変わったときだけ、閲覧画面を描き直す
     $('empty').hidden = !empty;
     if (empty) $('empty').textContent = dbPending ? '保存領域を準備中です…' : locked && lockKind !== 'versionchange' ? lockMsg() : saveState === 'unavailable' ? `部員名簿を読み込めません。保存領域を確認してください（原因: ${saveReason || '不明'}）。${blocked ? '他のタブやホーム画面のアプリを閉じてから、' : ''}使えるようになったら、このページを再読み込みしてください。それまで記録はできません` : '有効な部員がいません。「部員管理」で部員を登録してください';
     const lockedUnsaved = locked && store ? keyDiff(savedJson, JSON.stringify(store.state.records)).size : 0;
@@ -1858,17 +2104,41 @@ function startApp(env = {}) {
       let detail = e.status === 'invalid' || (e.problem && e.status !== 'active') ? PROBLEM_TEXT(e.problem) : '';
       if (e.status === 'active') { if (!rescue) actions.push({ type: 'back', label: '記録画面に戻る' }); if (!e.problem) actions.push({ type: 'end', label: '練習を終了' }); }
       else if (e.status === 'suspended' && e.resumable) { if (b1Ids.has(e.practiceId)) detail = B1_TEXT; else actions.push({ type: 'resume', label: '再開' }); }
+      if (e.status === 'ended' || e.status === 'suspended') actions.push({ type: 'view', label: '記録を見る' }); // 閲覧は、終了済み・中断中だけ（記録中・要確認は対象外）
       return { practiceId: e.practiceId, title, detail, status: e.status, actions };
     });
     const hint = !act.length ? '有効な部員がいません。「部員管理」で部員を登録してください' : listData.active.kind === 'practice' ? '記録中の練習は、中断中として残ります。部員順記録は、いまの有効部員が名簿順で登録されます' : '立ごとに記録する練習を始めます。部員順記録は、いまの有効部員が名簿順で登録されます';
-    return { disabled: locked || busy || ov.isOpen() || dbPending, notice: listNotice, rescue: rescue && rescueInfo ? RESCUE_COPY[rescueInfo.copy](rescueInfo.info) : null, rows, start: { disabled: !act.length, hint }, csvDisabled: !db || dbPending };
+    return { disabled: locked || busy || ov.isOpen() || dbPending, notice: listNotice, rescue: rescue && rescueInfo ? RESCUE_COPY[rescueInfo.copy](rescueInfo.info) : null, rows, legacy: legacyState && legacyState.error ? { state: 'error', error: legacyState.error } : legacyState && legacyState.count ? { state: 'present' } : null, start: { disabled: !act.length, hint }, csvDisabled: !db || dbPending };
   }
   let listSig = '';
   function renderList() {
     if (!listData || store || !(screenMode === 'list' || screenMode === 'rescue')) { listSig = ''; return; }
+    ensureLegacy();
     const m = listModel(), sig = JSON.stringify(m); if (sig === listSig && !$('listView').hidden) return; listSig = sig; listView.render(m);
   }
   const listView = createListView({ doc, root: $('listView'), onAction: a => { onListAction(a); } });
+  // 旧データ（test-session）の有無を、一覧を出すときに1回だけ確認する（読み取りのみ）。失敗しても入口は隠さず、エラー表示と再試行を出す
+  function ensureLegacy() {
+    if (legacyState !== null || legacyLoading || !db || locked || dbPending) return;
+    legacyLoading = true;
+    (async () => {
+      try { const r = await withTimeout(readLegacyView(db), timeoutMs); legacyState = { count: r.shots.length }; }
+      catch (e) { legacyState = { error: (e && e.message) || '原因不明' }; }
+      finally { legacyLoading = false; listSig = ''; render(); }
+    })();
+  }
+  const viewer = createViewer({ doc, root: $('viewerView'), getDb: () => db, canFetch: () => !!db && !locked && !dbPending, timed: p => withTimeout(p, timeoutMs), onBack: () => { leaveViewer(''); }, onClosed: msg => { leaveViewer(msg); } });
+  // 記録の閲覧（読み取り専用）。入口は、練習の一覧（通常／退避用）。戻ると、元の一覧（通常／退避用）に戻る。再読み込みしたときは一覧を開く（閲覧画面は復元しない）
+  function openViewer(kind, practiceId) {
+    if (busy || ov.isOpen() || locked || !db || dbPending || store || !(screenMode === 'list' || screenMode === 'rescue')) return;
+    viewCtx = { from: screenMode }; screenMode = 'view'; nav.setListIntent(true); listNotice = ''; say(''); viewer.open({ kind, practiceId }); render();
+  }
+  async function leaveViewer(notice) {
+    if (screenMode !== 'view') return;
+    const from = viewCtx ? viewCtx.from : 'list';
+    viewer.close(); viewCtx = null; screenMode = from; listNotice = notice || ''; listSig = ''; render();
+    try { if (db && !locked) { listData = await withTimeout(listPractices(db), timeoutMs); listSig = ''; render(); } } catch (e) { failure(e); } // 一覧を読み直す（状態が変わっていることがある）。読めなければ前の一覧のまま
+  }
   async function refreshList() { listData = await withTimeout(listPractices(db), timeoutMs); listSig = ''; render(); }
   // 練習の画面を閉じて、一覧へ移る（Store・保存状態を破棄する。呼ぶ前に、未保存がないことを確認しておく）
   function enterList(mode, copy) {
@@ -2073,6 +2343,9 @@ function startApp(env = {}) {
     else if (a.type === 'end') openEndDialog('list');
     else if (a.type === 'release') openReleaseDialog();
     else if (a.type === 'csv') exportShotCsv();
+    else if (a.type === 'view') openViewer('practice', a.practiceId);
+    else if (a.type === 'legacyView') openViewer('legacy');
+    else if (a.type === 'legacyRetry') { legacyState = null; render(); }
   }
   $('toList').onclick = () => { goList(); };
   $('endBtn').onclick = () => { openEndDialog('practice'); };
@@ -2120,7 +2393,7 @@ function startApp(env = {}) {
     }
     dbPending = false; render(); rosterView.render();
   })();
-  return { ready, api: { getList: () => listData, getStore: () => store, exportShotCsv, getRoster: () => roster, getDb: () => db, showTab, ops, state: () => ({ saveState, saveReason, unsaved: new Set(unsaved), deferred, tab, syncing, dbPending, screenMode, listIntent: nav.listIntent(), rescue: rescueInfo ? { copy: rescueInfo.copy } : null, held: pHeld ? { ...pHeld } : null, busy, advancing, overlay: ov.isOpen() }) } };
+  return { ready, api: { getList: () => listData, getStore: () => store, exportShotCsv, getRoster: () => roster, getDb: () => db, showTab, ops, state: () => ({ saveState, saveReason, unsaved: new Set(unsaved), deferred, tab, syncing, dbPending, screenMode, listIntent: nav.listIntent(), rescue: rescueInfo ? { copy: rescueInfo.copy } : null, held: pHeld ? { ...pHeld } : null, busy, advancing, overlay: ov.isOpen() }), viewer: () => viewer.state(), legacy: () => legacyState } };
 }
 
 startApp();

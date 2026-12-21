@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>閲覧画面の確認用データ作成（確認用DB専用）</title>
+<style>
+body{font:16px/1.6 system-ui,sans-serif;margin:14px;max-width:820px}
+h1{font-size:20px}h2{font-size:17px;margin:18px 0 6px}
+button{font:inherit;padding:10px 14px;margin:4px 6px 4px 0;min-height:44px}
+pre{background:#f4f4f4;padding:10px;overflow:auto;white-space:pre-wrap;word-break:break-all;font-size:13px}
+.w{color:#a00;font-weight:700}code{background:#eee;padding:0 4px}
+table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px;vertical-align:top;font-size:14px}
+</style></head><body>
+<h1>閲覧画面の確認用データ作成（確認用DB専用）</h1>
+<p class="w">このページは、実機確認のためだけのものです。アプリ本体（index.html）には含まれません。操作できるのは、下に表示する確認用DBだけです。通常のDBは開きません。DB名は、このページの中で固定されていて、入力・URL・保存領域からは変えられません。</p>
+<p>対象のDB: <code id="dbname"></code>　<span id="ver"></span></p>
+<p>先に、同じ場所の <code>index.html</code>（確認用ビルド）を一度開いてください（DBがなければ、このページは何も作りません）。追加するデータの部員IDは、確認用DBの名簿の有効な部員（最大3名）を使います（いなければ仮のIDを使います。その場合、閲覧画面では「名簿にありません」と表示されます）。</p>
+<ul>
+<li>追加は「追加」だけです。既存のレコードを上書き・削除しません。同じキーに別の内容のレコードがあれば、何も書かずに中止します。</li>
+<li><b>このページが実際に追加した行だけ</b>を、「所有記録」としてこのブラウザに控えます。<b>追加の前から同じ内容で存在していた行は、所有記録に入れません</b>（復元しても削除しません）。</li>
+<li>復元は、所有記録にあり、<b>いまの内容が追加したままの行だけ</b>を削除します。アプリで内容が変わった行は削除しません。<b>所有記録がない・壊れている場合は、何も削除しません。</b></li>
+<li>DBのバージョンが想定（2）以外、またはストア構成が想定と違う場合は、追加・復元できません。</li>
+<li>追加した練習（<code>p_zzseed_…</code>）は、アプリで再開・記録しないでください。</li>
+<li>旧データの異常（範囲外・重複など）を追加すると、射記録CSVの書き出しは拒否されます（既存の仕様です）。確認後は復元してください。</li>
+</ul>
+
+<h2>1. 現在の状態</h2>
+<button id="show">状態を表示</button>
+<pre id="state">（未表示）</pre>
+
+<h2>2. データの追加・復元（ケースごと）</h2>
+<table><thead><tr><th>ケース</th><th>操作</th><th>いまの状態</th></tr></thead><tbody id="cases"></tbody></table>
+<h2>3. すべて復元</h2>
+<button id="restoreAll">追加したデータをすべて復元</button>
+
+<h2>記録</h2>
+<pre id="log"></pre>
+<script>
+'use strict';
+const TARGET = 'kyudo-hit-position-check-2b2';   // 操作する確認用DB（この1か所だけ。入力・URL・保存領域からは受け取らない）
+const NORMAL_NAME = 'kyudo-hit-position';          // 通常のDB。一致したら動作を停止する
+if (TARGET === NORMAL_NAME) { document.body.innerHTML = '<p class="w">通常のDBは操作できません。</p>'; throw new Error('通常のDBは操作しません'); }
+const $ = id => document.getElementById(id);
+$('dbname').textContent = TARGET;
+const EXPECTED_VERSION = 2;                         // 確認用DBの想定バージョン（これ以外では、追加・復元しない）
+const EXPECTED_STORES = { members: 'id', meta: 'key', shots: 'id' }; // 想定するストアとkeyPath（これと違えば、追加・復元しない）
+const LOGKEY = 'seedViewerLog:v1';                  // 作成前のハッシュ・直前の操作・練習のケースの部員の控え
+const OWNKEY = 'seedViewerOwned:v2:' + TARGET;      // 所有記録：このページが実際に add に成功した行（ケース・ストア・キー・追加時の正規化済み内容）
+const T0 = 1764547200000;                          // 追加する行の時刻（固定）
+const log = m => { $('log').textContent = new Date().toLocaleTimeString() + '  ' + m + '\n' + $('log').textContent; };
+
+// ---- DB（存在しなければ作らない。バージョン・ストア構成も確認する） ----
+const openRaw = () => new Promise((res, rej) => {
+  let absent = false; const q = indexedDB.open(TARGET);
+  q.onupgradeneeded = () => { absent = true; q.transaction.abort(); };   // 存在しない場合に、新しく作らない
+  q.onsuccess = () => res(q.result);
+  q.onerror = () => rej(absent ? new Error('確認用DBがありません。先に index.html（確認用ビルド）を開いてください') : q.error);
+  q.onblocked = () => rej(new Error('他のタブがDBを使っています'));
+});
+const infoOf = db => { const stores = {}; for (const n of db.objectStoreNames) stores[n] = db.transaction(n).objectStore(n).keyPath; return { version: db.version, stores }; };
+function problemOf(info) { // 想定外なら、理由を返す（なければ ''）
+  if (info.version !== EXPECTED_VERSION) return 'DBバージョンが想定（' + EXPECTED_VERSION + '）と違います（実際: ' + info.version + '）。追加・復元はできません';
+  const have = Object.keys(info.stores).sort().join(','), want = Object.keys(EXPECTED_STORES).sort().join(',');
+  if (have !== want) return 'ストア構成が想定と違います（想定: ' + want + ' ／ 実際: ' + (have || 'なし') + '）。追加・復元はできません';
+  for (const n of Object.keys(EXPECTED_STORES)) if (info.stores[n] !== EXPECTED_STORES[n]) return 'ストア ' + n + ' のkeyPathが想定と違います（想定: ' + EXPECTED_STORES[n] + ' ／ 実際: ' + JSON.stringify(info.stores[n]) + '）。追加・復元はできません';
+  return '';
+}
+async function openTarget() { const db = await openRaw(); const p = problemOf(infoOf(db)); if (p) { db.close(); throw new Error(p); } return db; }
+const all = (db, s) => !db.objectStoreNames.contains(s) ? Promise.resolve([]) : new Promise((res, rej) => { const r = db.transaction(s).objectStore(s).getAll(); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+
+// ---- 比較用の正規化とハッシュ（seed.html と同じ計算） ----
+const norm = v => { if (v === undefined) return { $u: 1 }; if (typeof v === 'number') return Number.isFinite(v) ? (Object.is(v, -0) ? { $n: '-0' } : v) : { $n: String(v) }; if (v === null || typeof v !== 'object') return v; if (Array.isArray(v)) return v.map(norm); return Object.fromEntries(Object.keys(v).sort().map(k => [k, norm(v[k])])); };
+const canon = v => JSON.stringify(norm(v));
+const sha = async t => { if (typeof crypto !== 'undefined' && crypto.subtle) { const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(t)); return [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, '0')).join('').slice(0, 16); } let h = 2166136261; for (let i = 0; i < t.length; i++) { h ^= t.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(16) + '(簡易)'; };
+const sortBy = (a, k) => a.slice().sort((x, y) => String(x[k]).localeCompare(String(y[k])));
+async function snapshot(db) { // seed.html と同じ計算（全体・activePractice以外・射のみ・練習レコードのみ）に、部員のみを加えたもの
+  const meta = await all(db, 'meta'), shots = await all(db, 'shots'), members = await all(db, 'members');
+  const practices = meta.filter(r => String(r.key).startsWith('practice:'));
+  return {
+    shots, members: members.length, practices: practices.length, metaRows: meta,
+    hashAll: await sha(JSON.stringify([sortBy(meta, 'key'), sortBy(shots, 'id'), sortBy(members, 'id')])),
+    hashNoActive: await sha(JSON.stringify([sortBy(meta.filter(r => r.key !== 'activePractice'), 'key'), sortBy(shots, 'id'), sortBy(members, 'id')])),
+    hashShots: await sha(JSON.stringify(sortBy(shots, 'id'))), hashPractices: await sha(JSON.stringify(sortBy(practices, 'key'))), hashMembers: await sha(JSON.stringify(sortBy(members, 'id'))),
+  };
+}
+const HK = ['hashAll', 'hashNoActive', 'hashShots', 'hashPractices', 'hashMembers'];
+const hashesOf = s => Object.fromEntries(HK.map(k => [k, s[k]]));
+
+// ---- 追加するデータの定義（固定。追加したものだけを識別できるよう、練習IDは p_zzseed_、旧データの部員IDと一部のキーは zzseed を含む） ----
+const P8_ID = 'p_zzseed_8r', U_ID = 'p_zzseed_unk', LEGACY = 'test-session';
+const HIT = [0, 0], MISS = [3, 3];
+const sh = (r) => r === 'U' ? { status: 'unlocated_miss' } : r === 'W' ? { status: 'weird' } : r === 'N' ? { status: 'located', x: NaN, y: 0 } : { status: 'located', x: r[0], y: r[1] };
+const legacy = (id, memberId, shotIndex, r) => { const v = { id, sessionId: LEGACY, shotIndex, ...sh(r), updatedAt: T0 }; if (memberId !== undefined) v.memberId = memberId; return { store: 'shots', key: id, value: v }; };
+const lg = (m, i, r) => legacy(`${LEGACY}:${m}:${i}`, m, i, r);
+const pshot = (pid, m, round, i, r) => { const id = `${pid}:${m}:${round}:${i}`; return { store: 'shots', key: id, value: { id, sessionId: pid, memberId: m, round, shotIndex: i, ...sh(r), updatedAt: T0 } }; };
+const pmeta = (pid, value) => ({ store: 'meta', key: 'practice:' + pid, value: { key: 'practice:' + pid, value } });
+const rotate = (a, n) => a.map((_, i) => a[(i + n) % a.length]);
+const CASES = [
+  { id: 'L1', title: 'L1 旧データ（通常）', desc: '部員ID zzseed_a・b・c（名簿にない部員）。a：◯×位置不明◯、b：2射、c：位置不明1射。期待：全体 7射3中', rows: () => [
+    lg('zzseed_a', 0, HIT), lg('zzseed_a', 1, [2, 2]), lg('zzseed_a', 2, 'U'), lg('zzseed_a', 3, [0.2, 0.2]),
+    lg('zzseed_b', 0, [0.5, 0]), lg('zzseed_b', 1, [0, -3]), lg('zzseed_c', 0, 'U')] },
+  { id: 'L2', title: 'L2 旧データ：重複射', desc: 'zzseed_d の射番号1が2件（◯と×）。zzseed_e の射番号0が3件（◯◯×）。zzseed_d の射番号0は正常な1件。期待：通常の射は1件、別枠に5件（重複）。全件が集計に含まれない', rows: () => [
+    lg('zzseed_d', 0, HIT), legacy('zzseed:dup2:a', 'zzseed_d', 1, HIT), legacy('zzseed:dup2:b', 'zzseed_d', 1, MISS),
+    legacy('zzseed:dup3:a', 'zzseed_e', 0, HIT), legacy('zzseed:dup3:b', 'zzseed_e', 0, HIT), legacy('zzseed:dup3:c', 'zzseed_e', 0, MISS)] },
+  { id: 'L3', title: 'L3 旧データ：射番号の範囲外', desc: 'zzseed_f の正常な射番号2が1件。射番号 4・-1（範囲外）、1.5・文字列"x"（整数ではない）が別枠に出る', rows: () => [
+    lg('zzseed_f', 2, [0.1, 0.1]), legacy('zzseed:range:4', 'zzseed_f', 4, 'U'), legacy('zzseed:range:neg', 'zzseed_f', -1, 'U'), legacy('zzseed:range:frac', 'zzseed_f', 1.5, 'U'), legacy('zzseed:range:str', 'zzseed_f', 'x', 'U')] },
+  { id: 'L4', title: 'L4 旧データ：部員ID不正', desc: '部員IDなし（2件：未設定・空文字）と、数値7。別枠に「部員IDが不正」と出る。別の部員の記録にはならない', rows: () => [
+    legacy('zzseed:badid:undef', undefined, 0, HIT), legacy('zzseed:badid:empty', '', 0, HIT), legacy('zzseed:badid:num', 7, 0, HIT)] },
+  { id: 'L5', title: 'L5 旧データ：複数の異常', desc: '部員IDが不正で、射番号も不正（未設定と"x"、数値9と8）。別枠に、両方の理由が出る（重複とは表示されない）', rows: () => [
+    legacy('zzseed:multi:a', undefined, 'x', 'U'), legacy('zzseed:multi:b', 9, 8, 'U')] },
+  { id: 'P8', title: 'P8 8立の終了済み練習', desc: '立1〜8（立ごとに部員の並びが回る）、終了済み、立8まで。立の切り替えがプルダウンになる。第1・2・8立に射がある。部員は名簿の有効な部員（最大3名）', members: true, rows: M => {
+    const rm = {}; for (let r = 1; r <= 8; r++) rm[String(r)] = rotate(M, r - 1);
+    const rows = [pmeta(P8_ID, { id: P8_ID, mode: 'member_order', memberId: null, date: '2025-12-01', startedAt: T0, endedAt: T0 + 3600000, cursor: { round: 8 }, rev: 14, updatedAt: T0 + 3600000, roundMembers: rm }),
+      pshot(P8_ID, M[0], 1, 0, HIT), pshot(P8_ID, M[0], 1, 1, [2, 2]), pshot(P8_ID, M[0], 1, 2, 'U'), pshot(P8_ID, M[0], 2, 0, HIT), pshot(P8_ID, M[0], 8, 0, HIT), pshot(P8_ID, M[0], 8, 1, MISS)];
+    if (M[1]) rows.push(pshot(P8_ID, M[1], 1, 0, [0.3, 0.1]), pshot(P8_ID, M[1], 1, 1, [0.6, 0.6]), pshot(P8_ID, M[1], 2, 0, HIT));
+    return rows; } },
+  { id: 'U', title: 'U 判定できない射を含む通常練習（中断中）', desc: '先頭の部員：◯・状態が不明（？）・座標が数値でない（？）・位置不明。期待：先頭の部員は2射1中（？は2件、集計に含めない）。2人目の×は別に1射', members: true, rows: M => {
+    const rows = [pmeta(U_ID, { id: U_ID, mode: 'member_order', memberId: null, date: '2025-11-30', startedAt: T0 - 86400000, endedAt: null, cursor: { round: 1 }, rev: 0, updatedAt: T0 - 86400000, roundMembers: { '1': M.slice(0, 2) } }),
+      pshot(U_ID, M[0], 1, 0, HIT), pshot(U_ID, M[0], 1, 1, 'W'), pshot(U_ID, M[0], 1, 2, 'N'), pshot(U_ID, M[0], 1, 3, 'U')];
+    if (M[1]) rows.push(pshot(U_ID, M[1], 1, 0, MISS));
+    return rows; } },
+];
+const byId = id => CASES.find(c => c.id === id);
+
+// ---- 所有記録の検証 ----
+// 所有記録の各行は、そのケースの定義（部員IDだけが変数）と一致しなければならない。DBの内容は、所有権の根拠にしない
+// ・L1〜L5 は定義が固定。P8・U は、部員IDが名簿で変わるので、定義を「部員IDの仮の印」で作り、部員数1〜3の3通りと突き合わせる
+// ・1つでも合わない行があれば、所有記録全体が壊れているとみなす（一部だけを選んで復元しない）
+const phTok = j => '@@M' + j + '@@';
+function bindStr(tpl, act, map) { // 定義の文字列（仮の印を含む）と実際の文字列を突き合わせ、部員IDを map に束縛する
+  if (typeof act !== 'string') return false;
+  const parts = tpl.split(/(@@M\d@@)/), idx = []; let re = '^';
+  parts.forEach((x, i) => { if (i % 2 === 0) re += x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); else { re += '([^:\\s]+)'; idx.push(+x.slice(3, -2)); } });
+  const m = new RegExp(re + '$').exec(act); if (!m) return false;
+  for (let n = 0; n < idx.length; n++) { const j = idx[n], id = m[n + 1]; if (!memberIdOk(id)) return false; if (j in map) { if (map[j] !== id) return false; } else map[j] = id; }
+  return true;
+}
+function unify(t, a, map) { // 正規化済みの定義と、所有記録の canon を解析したものが、同じ構造・同じ値か
+  if (typeof t === 'string') return bindStr(t, a, map);
+  if (t === null || typeof t !== 'object') return t === a;
+  if (Array.isArray(t)) return Array.isArray(a) && a.length === t.length && t.every((x, i) => unify(x, a[i], map));
+  if (a === null || typeof a !== 'object' || Array.isArray(a)) return false;
+  const tk = Object.keys(t).sort(), ak = Object.keys(a).sort();
+  return tk.length === ak.length && tk.every((k, i) => k === ak[i] && unify(t[k], a[k], map));
+}
+function checkEntryAgainst(rows, e, map) { // → '' または理由。rows は、部員数を決めたときの、そのケースの定義
+  const sameStore = rows.filter(r => r.store === e.store);
+  if (!sameStore.length) return 'ケースとストアの不整合（' + e.case + ' に ' + e.store + ' の行はありません）';
+  let canonProblem = '';
+  for (const r of sameStore) {
+    const m2 = { ...map }; if (!bindStr(r.key, e.key, m2)) continue;
+    let parsed; try { parsed = JSON.parse(e.canon); } catch (x) { return 'canonがJSONではありません（' + e.key + '）'; }
+    if (JSON.stringify(parsed) !== e.canon) { canonProblem = 'canonが正規の形式ではありません（' + e.key + '）'; continue; }
+    if (!unify(JSON.parse(JSON.stringify(norm(r.value))), parsed, m2)) { canonProblem = 'canonの内容が、ケース ' + e.case + ' の定義と一致しません（' + e.key + '）'; continue; }
+    Object.assign(map, m2); return '';
+  }
+  return canonProblem || 'ケースとキーの不整合（' + e.case + ' では生成されないキー: ' + e.key + '）';
+}
+function validateOwned(entries) { // → '' （妥当）または理由
+  const seen = new Set(), byCase = {};
+  for (const e of entries) {
+    if (!CASES.some(c => c.id === e.case)) return '未知のケース（' + e.case + '）';
+    const k = e.store + '\u0000' + e.key; if (seen.has(k)) return '同じ所有対象が重複しています（' + e.store + ':' + e.key + '）'; seen.add(k);
+    (byCase[e.case] = byCase[e.case] || []).push(e);
+  }
+  for (const cid of Object.keys(byCase)) {
+    const c = byId(cid), variants = c.members ? [1, 2, 3].map(k => c.rows(Array.from({ length: k }, (_, j) => phTok(j)))) : [c.rows()];
+    let best = { at: -1, why: '' }, ok = false; // 部員数の仮定ごとに検証し、どれか1つで全行が合えば妥当。理由は、最も先まで検証が進んだものを出す
+    for (const rows of variants) {
+      const map = {}; let fail = null;
+      for (let i = 0; i < byCase[cid].length && !fail; i++) { const why = checkEntryAgainst(rows, byCase[cid][i], map); if (why) fail = { at: i, why }; }
+      if (!fail) { const ids = Object.values(map); if (new Set(ids).size !== ids.length) fail = { at: byCase[cid].length, why: '部員IDが一貫していません（同じIDを別の部員に割り当てています）' }; }
+      if (!fail) { ok = true; break; }
+      if (fail.at > best.at) best = fail;
+    }
+    if (!ok) return best.why || ('ケース ' + cid + ' の所有記録を確認できません');
+  }
+  return '';
+}
+
+// ---- 所有記録（このページが、実際に add に成功した行だけを控える。DBのスキーマは変えない） ----
+function readOwned() { // → { state: 'none'（記録なし）| 'ok' | 'broken'（壊れている・読めない）, entries, reason }
+  let raw; try { raw = localStorage.getItem(OWNKEY); } catch (e) { return { state: 'broken', entries: [], reason: '保存領域を読めません' }; }
+  if (raw === null) return { state: 'none', entries: [] };
+  let o;
+  try {
+    o = JSON.parse(raw);
+    if (!o || o.v !== 2 || !Array.isArray(o.entries) || !o.entries.every(e => e && typeof e === 'object' && Object.keys(e).sort().join() === 'canon,case,key,store' && typeof e.case === 'string' && (e.store === 'meta' || e.store === 'shots') && typeof e.key === 'string' && typeof e.canon === 'string')) throw new Error('形式');
+  } catch (e) { return { state: 'broken', entries: [], reason: '所有記録の形式が正しくありません' }; }
+  const why = validateOwned(o.entries); // 形式が正しくても、ケースの定義と合わなければ、所有記録全体を壊れているとみなす（修正も再生成もしない）
+  if (why) return { state: 'broken', entries: [], reason: '所有記録の内容が想定と合いません：' + why };
+  return { state: 'ok', entries: o.entries };
+}
+function writeOwned(entries) {
+  const bad = validateOwned(entries); if (bad) throw new Error('所有記録が検証に合格しないため、保存しません（' + bad + '）'); // 検証に通らない所有記録は、書かない
+  if (!entries.length) { localStorage.removeItem(OWNKEY); if (localStorage.getItem(OWNKEY) !== null) throw new Error('所有記録を更新できませんでした'); return; }
+  const t = JSON.stringify({ v: 2, entries }); localStorage.setItem(OWNKEY, t); if (localStorage.getItem(OWNKEY) !== t) throw new Error('所有記録を保存できませんでした');
+}
+const sameKey = (a, b) => a.store === b.store && a.key === b.key;
+
+// ---- 追加と復元 ----
+// 追加：add のみ。存在しない行だけを add し、実際に add した行の一覧を返す。同じキーに同じ内容がある行は「作成済み」で、add も所有記録への登録もしない
+function addRows(db, rows) {
+  return new Promise((res, rej) => {
+    const tx = db.transaction(['meta', 'shots'], 'readwrite'); const out = { added: [], same: 0 }; let bad = null;
+    tx.oncomplete = () => res(out);
+    tx.onabort = () => rej(bad ? new Error('既存のレコードと内容が違うため、何も書きませんでした（' + bad + '）') : (tx.error || new Error('中止しました')));
+    for (const r of rows) {
+      const st = tx.objectStore(r.store), q = st.get(r.key);
+      q.onsuccess = () => { if (bad) return; const cur = q.result; if (cur === undefined) { st.add(r.value); out.added.push(r); } else if (canon(cur) === canon(r.value)) out.same++; else { bad = r.store + ':' + r.key; tx.abort(); } };
+    }
+  });
+}
+// 削除：targets は { store, key, canon }。いまの内容が canon と一致する行だけを削除する
+function removeTargets(db, targets) {
+  return new Promise((res, rej) => {
+    const tx = db.transaction(['meta', 'shots'], 'readwrite'); const out = { deleted: [], absent: [], modified: [] };
+    tx.oncomplete = () => res(out); tx.onabort = () => rej(tx.error || new Error('中止しました'));
+    for (const t of targets) {
+      const st = tx.objectStore(t.store), q = st.get(t.key);
+      q.onsuccess = () => { const cur = q.result; if (cur === undefined) out.absent.push(t); else if (canon(cur) === t.canon) { st.delete(t.key); out.deleted.push(t); } else out.modified.push(t); };
+    }
+  });
+}
+const readLog = () => { try { return JSON.parse(localStorage.getItem(LOGKEY + ':' + TARGET) || '{}'); } catch { return {}; } };
+const writeLog = o => { try { localStorage.setItem(LOGKEY + ':' + TARGET, JSON.stringify(o)); } catch (e) { /* 控えが書けなくても、追加・復元の安全性には影響しない */ } };
+const memberIdOk = id => typeof id === 'string' && !!id && !id.includes(':');
+async function pickMembers(db) {
+  const ms = (await all(db, 'members')).filter(m => m && m.status === 'active' && memberIdOk(m.id));
+  ms.sort((a, b) => (a.sortOrder - b.sortOrder) || (a.createdAt - b.createdAt) || (a.id < b.id ? -1 : 1));
+  const ids = ms.slice(0, 3).map(m => m.id); return ids.length ? ids : ['zzseed_p1', 'zzseed_p2'];
+}
+// 練習のケースで使う部員ID: 作成済みの練習の部員構成 → 一度復元したあとの再作成では控えた部員 → 名簿（作成時）の順
+async function membersFor(db, c) {
+  const pid = c.id === 'P8' ? P8_ID : U_ID, cur = await new Promise((res, rej) => { const q = db.transaction('meta').objectStore('meta').get('practice:' + pid); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+  const fromRow = cur && cur.value && cur.value.roundMembers && cur.value.roundMembers['1'];
+  if (Array.isArray(fromRow) && fromRow.length && fromRow.every(memberIdOk)) return fromRow.slice();
+  const saved = readLog().members; if (!cur && Array.isArray(saved) && saved.length && saved.every(memberIdOk)) return saved.slice();
+  return pickMembers(db);
+}
+const rowsOf = async (db, c) => c.members ? c.rows(await membersFor(db, c)) : c.rows();
+function isSeed(r, store) { // 接頭辞で、このページのデータらしい行を数える（状態表示用。復元の対象は所有記録だけ）
+  if (store === 'meta') return String(r.key).startsWith('practice:p_zzseed_');
+  return String(r.sessionId).startsWith('p_zzseed_') || String(r.id).startsWith('zzseed:') || String(r.memberId).startsWith('zzseed_');
+}
+async function caseState(db, c, own) {
+  const rows = await rowsOf(db, c); let same = 0, diff = 0, none = 0;
+  for (const r of rows) { const cur = await new Promise((res, rej) => { const q = db.transaction(r.store).objectStore(r.store).get(r.key); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); if (cur === undefined) none++; else if (canon(cur) === canon(r.value)) same++; else diff++; }
+  const owned = own.entries.filter(e => e.case === c.id).length;
+  const base = diff ? '内容が異なる行あり（' + diff + '行）' : same === rows.length ? '作成済み（' + same + '行）' : same ? '一部のみ（' + same + '/' + rows.length + '行）' : 'なし';
+  const unowned = same - Math.min(same, owned);
+  return { text: base + (owned ? '／このページが追加した行: ' + owned + '行' : '') + (unowned > 0 && same ? '／同じ内容で、このページが追加していない行: ' + unowned + '行（復元しても削除しません）' : '') };
+}
+
+// ---- 画面 ----
+const fmt = s => ['全体: ' + s.hashAll, 'activePractice以外: ' + s.hashNoActive, '射のみ: ' + s.hashShots, '練習レコードのみ: ' + s.hashPractices, '部員のみ: ' + s.hashMembers].join(' / ');
+async function show() {
+  let db; try { db = await openRaw(); } catch (e) { $('ver').textContent = ''; throw e; }
+  try {
+    const info = infoOf(db), problem = problemOf(info); $('ver').textContent = '（DBバージョン 想定 ' + EXPECTED_VERSION + '／実際 ' + info.version + '）';
+    const tb = $('cases'); tb.textContent = ''; $('restoreAll').disabled = !!problem;
+    if (problem) { $('state').textContent = '【操作できません】' + problem + '\nストア: ' + (Object.keys(info.stores).map(n => n + '(' + JSON.stringify(info.stores[n]) + ')').join(', ') || 'なし'); return; }
+    const s = await snapshot(db), lgd = readLog(), own = readOwned(), ownedBy = {};
+    for (const e of own.entries) ownedBy[e.case] = (ownedBy[e.case] || 0) + 1;
+    const seeds = s.shots.filter(r => isSeed(r, 'shots')).length + s.metaRows.filter(r => isSeed(r, 'meta')).length;
+    const unowned = [...s.shots.filter(r => isSeed(r, 'shots')).map(r => ({ store: 'shots', key: r.id })), ...s.metaRows.filter(r => isSeed(r, 'meta')).map(r => ({ store: 'meta', key: r.key }))].filter(r => !own.entries.some(e => sameKey(e, r))).length;
+    const lines = ['練習: ' + s.practices + '件 / 射の総数: ' + s.shots.length + '件 / 部員: ' + s.members + '名', 'このページのデータらしい行（接頭辞で数えた数）: ' + seeds + '行'];
+    lines.push('所有記録（このページが追加した行）: ' + (own.state === 'broken' ? '壊れています（' + own.reason + '）。追加・復元はできません' : own.state === 'none' ? 'なし' : own.entries.length + '行（' + Object.keys(ownedBy).map(k => k + ':' + ownedBy[k]).join(' ') + '）'));
+    if (unowned) lines.push('所有記録にない行: ' + unowned + '行（自動では削除しません）');
+    lines.push('', '【現在のハッシュ】', fmt(s), '', '【作成前（最初の追加の直前）のハッシュ】', lgd.baseline ? fmt(lgd.baseline) : '（まだ追加していません）');
+    if (lgd.baseline && own.state === 'none') lines.push(HK.every(k => lgd.baseline[k] === s[k]) ? '→ 復元後の状態は、作成前と一致しています' : '→ 作成前と一致しません（アプリでデータが変わった可能性があります）');
+    else if (lgd.baseline && own.state === 'ok') lines.push('→ 追加した行が残っています');
+    if (lgd.last) lines.push('', '【直前の操作】' + lgd.last.label + '（' + lgd.last.time + '）', '操作の前: ' + fmt(lgd.last.before), '操作の後: ' + fmt(lgd.last.after));
+    $('state').textContent = lines.join('\n');
+    for (const c of CASES) {
+      const st = await caseState(db, c, own), tr = document.createElement('tr'), td1 = document.createElement('td'), td2 = document.createElement('td'), td3 = document.createElement('td');
+      td1.textContent = c.title + '：' + c.desc; td3.textContent = st.text;
+      for (const [label, fn, id] of [['追加', () => addCase(c.id), 'add'], ['復元', () => restoreCase(c.id), 'del']]) { const b = document.createElement('button'); b.textContent = label; b.id = id + c.id; b.onclick = fn; td2.appendChild(b); }
+      tr.append(td1, td2, td3); tb.appendChild(tr);
+    }
+  } finally { db.close(); }
+}
+async function withDb(label, fn) {
+  let msg = '', ok = false;
+  try {
+    const db = await openTarget(); let before, after;
+    try { before = hashesOf(await snapshot(db)); msg = await fn(db); after = hashesOf(await snapshot(db)); ok = true; const l = readLog(); l.last = { label, time: new Date().toLocaleTimeString(), before, after }; writeLog(l); } finally { db.close(); }
+  } catch (e) { msg = (e && e.message) || String(e); }
+  try { await show(); } catch (e) { /* 状態表示の失敗は、操作結果の記録に影響しない */ }
+  log((ok ? 'OK: ' : '中止・失敗: ') + label + '　' + (msg || ''));
+}
+function addCase(id) {
+  const c = byId(id);
+  return withDb(c.title + ' を追加', async db => {
+    const own = readOwned();
+    if (own.state === 'broken') throw new Error('所有記録が壊れているため、追加しません（' + own.reason + '）。追加した行を復元できなくなるためです。何も変更していません');
+    const rows = await rowsOf(db, c), l = readLog();
+    if (own.entries.length === 0) { l.baseline = hashesOf(await snapshot(db)); writeLog(l); } // このページがまだ何も追加していない状態＝作成前（復元後の比較用）
+    if (c.members) { l.members = rows.find(r => r.store === 'meta').value.value.roundMembers['1'].slice(); writeLog(l); }
+    const out = await addRows(db, rows);
+    if (!out.added.length) return '作成済みでした（変更なし。このページが追加していない同一内容の行は、所有記録に入れません）';
+    const entries = own.entries.filter(e => !out.added.some(r => sameKey(e, r))).concat(out.added.map(r => ({ case: id, store: r.store, key: r.key, canon: canon(r.value) })));
+    try { writeOwned(entries); }
+    catch (e) { // 所有記録を保存できないと、復元できない行が残る。追加した行（いま追加したばかり）だけを取り消す
+      await removeTargets(db, out.added.map(r => ({ store: r.store, key: r.key, canon: canon(r.value) })));
+      throw new Error('所有記録を保存できなかったため、追加した行を取り消しました（' + (e && e.message || e) + '）');
+    }
+    return out.added.length + '行を追加' + (out.same ? '（すでにあった同一内容の行 ' + out.same + '行は、所有記録に入れていません）' : '');
+  });
+}
+async function restoreEntries(db, pick) {
+  const own = readOwned();
+  if (own.state === 'broken') throw new Error('所有記録が壊れているため、何も削除しませんでした（' + own.reason + '）');
+  if (own.state === 'none') throw new Error('所有記録がないため、何も削除しませんでした（このページが追加した行を確認できません）');
+  const targets = own.entries.filter(pick);
+  if (!targets.length) return '対象の所有記録はありません（何も削除していません）';
+  const out = await removeTargets(db, targets);
+  const gone = [...out.deleted, ...out.absent], rest = own.entries.filter(e => !gone.some(g => sameKey(g, e)));
+  let note = ''; try { writeOwned(rest); } catch (e) { note = '／所有記録の更新に失敗しました（削除した行は、次回「なし」として扱われます）'; }
+  return out.deleted.length + '行を削除' + (out.absent.length ? '／すでになかった行: ' + out.absent.length + '行' : '') + (out.modified.length ? '／内容が変更されているため削除しなかった行: ' + out.modified.length + '行（所有記録には残してあります）' : '') + note;
+}
+function restoreCase(id) { const c = byId(id); return withDb(c.title + ' を復元', db => restoreEntries(db, e => e.case === id)); }
+$('show').onclick = () => show().catch(e => { $('state').textContent = '確認用DB: ' + e.message; log('失敗: ' + e.message); });
+$('restoreAll').onclick = () => withDb('追加したデータをすべて復元', db => restoreEntries(db, () => true));
+show().catch(e => { $('state').textContent = '確認用DB: ' + e.message; }); // 開いた時点で、状態とケース一覧を表示する（読み取りだけ。DBがなければ作らない）
+</script></body></html>

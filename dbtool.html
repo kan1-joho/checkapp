@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>確認用DBの削除・バージョン更新（確認用DB専用）</title>
+<style>
+body{font:16px/1.6 system-ui,sans-serif;margin:14px;max-width:820px}
+h1{font-size:20px}h2{font-size:17px;margin:18px 0 6px}
+button{font:inherit;padding:10px 14px;margin:4px 6px 4px 0;min-height:44px}
+button:disabled{opacity:.45}
+pre{background:#f4f4f4;padding:10px;overflow:auto;white-space:pre-wrap;word-break:break-all;font-size:13px}
+.w{color:#a00;font-weight:700}code{background:#eee;padding:0 4px}
+#confirm{border:2px solid #a00;padding:10px;margin:10px 0}
+.res{border:1px solid #888;padding:8px;margin:8px 0}
+.blocked{border-color:#b86e00;background:#fff4e0}.success{border-color:#1f6f3e;background:#e8f6ee}.error{border-color:#a00;background:#fdeaea}
+</style></head><body>
+<h1>確認用DBの削除・バージョン更新（確認用DB専用）</h1>
+<p class="w">versionchange の確認のためだけのページです。アプリ本体（index.html）には含まれません。操作できるのは、下に表示する確認用DBだけです。DB名は、このページの中で固定されていて、入力・URL・保存領域からは変えられません。通常のDBは開きません。</p>
+<p>対象のDB: <code id="dbname"></code></p>
+<p class="w">実行すると、確認用DBのデータが使えなくなります（削除、または別バージョン）。他の確認がすべて終わってから、最後に行ってください。確認ビルドを開いているタブ（タブA）を別に開いたまま、このページ（タブB）で実行します。</p>
+
+<h2>1. 現在の状態</h2>
+<button id="show">状態を表示</button>
+<pre id="state">（未表示）</pre>
+
+<h2>2. 操作（先に「状態を表示」を実行してください）</h2>
+<button id="askDelete" disabled>確認用DBを削除…（方法1・基本）</button>
+<button id="askBump" disabled>バージョンを+1…（方法2・補助）</button>
+<div id="confirm" hidden>
+  <p>操作：<b id="cOp"></b></p>
+  <p>DB名：<code id="cName"></code>　いまのバージョン：<b id="cVer"></b></p>
+  <p id="cNote"></p>
+  <button id="doIt">実行する</button><button id="cancel">やめる</button>
+</div>
+
+<h2>3. 結果（blocked・success・error は別々に表示します）</h2>
+<div id="result" class="res">（まだ実行していません）</div>
+<p id="recover"></p>
+<h2>記録</h2>
+<pre id="log"></pre>
+<script>
+'use strict';
+const TARGET = 'kyudo-hit-position-check-2b2';   // 操作する確認用DB（この1か所だけ。入力・URL・保存領域からは受け取らない）
+const NORMAL_NAME = 'kyudo-hit-position';          // 通常のDB。一致したら動作を停止する
+const EXPECTED_VERSION = 2;                         // 確認用DBの想定バージョン（これ以外では、削除・+1の操作を有効にしない）
+const EXPECTED_STORES = { members: 'id', meta: 'key', shots: 'id' }; // 想定するストアとkeyPath
+const $ = id => document.getElementById(id);
+$('dbname').textContent = TARGET;
+if (TARGET === NORMAL_NAME) { document.body.innerHTML = '<p class="w">通常のDBは操作できません。</p>'; throw new Error('通常のDBは操作しません'); }
+const log = m => { $('log').textContent = new Date().toLocaleTimeString() + '  ' + m + '\n' + $('log').textContent; };
+let seen = null, pending = null; // seen: 「状態を表示」で確認したバージョン ／ pending: 確認待ちの操作
+const setResult = (kind, text) => { const r = $('result'); r.className = 'res ' + kind; r.textContent = text; log(text); };
+function problemOf(s) { // 想定外なら理由を返す（なければ ''）
+  if (s.version !== EXPECTED_VERSION) return 'DBバージョンが想定（' + EXPECTED_VERSION + '）と違います（実際: ' + s.version + '）';
+  const have = s.names.slice().sort().join(','), want = Object.keys(EXPECTED_STORES).sort().join(',');
+  if (have !== want) return 'ストア構成が想定と違います（想定: ' + want + ' ／ 実際: ' + (have || 'なし') + '）';
+  for (const n of Object.keys(EXPECTED_STORES)) if (s.keyPaths[n] !== EXPECTED_STORES[n]) return 'ストア ' + n + ' のkeyPathが想定と違います';
+  return '';
+}
+const setButtons = on => { $('askDelete').disabled = !on; $('askBump').disabled = !on; };
+
+// 現在のバージョンと中身を読む（存在しなければ作らない。upgradeneeded が来たら中断する）
+const readTarget = () => new Promise((res, rej) => {
+  let absent = false; const q = indexedDB.open(TARGET);
+  q.onupgradeneeded = () => { absent = true; q.transaction.abort(); };
+  q.onsuccess = async () => {
+    const d = q.result;
+    try {
+      const names = [...d.objectStoreNames], counts = {}, keyPaths = {};
+      for (const n of names) { keyPaths[n] = d.transaction(n).objectStore(n).keyPath; counts[n] = await new Promise((r, j) => { const c = d.transaction(n).objectStore(n).count(); c.onsuccess = () => r(c.result); c.onerror = () => j(c.error); }); }
+      res({ version: d.version, names, counts, keyPaths });
+    } catch (e) { rej(e); } finally { d.close(); }
+  };
+  q.onerror = () => rej(absent ? new Error('確認用DBがありません（作成しませんでした）') : q.error);
+  q.onblocked = () => rej(new Error('他のタブがDBを使っています'));
+});
+async function show() {
+  setButtons(false); seen = null; hideConfirm();
+  try {
+    const s = await readTarget(), problem = problemOf(s);
+    $('state').textContent = ['DB名: ' + TARGET, 'バージョン: 想定 ' + EXPECTED_VERSION + ' ／ 実際 ' + s.version, 'ストア: ' + (s.names.map(n => n + '(' + s.counts[n] + '件)').join(', ') || '（なし）')].join('\n');
+    if (problem) { seen = null; $('state').textContent += '\n【操作できません】' + problem + '。削除・バージョン更新のボタンは使えません。元に戻す方法は、手順書の第3節（Macコンソール・ブックマークレット）を見てください。'; }
+    else { seen = s.version; setButtons(true); }
+  } catch (e) { $('state').textContent = '確認用DB: ' + e.message; log('状態: ' + e.message); }
+}
+function hideConfirm() { pending = null; $('confirm').hidden = true; }
+function ask(op) {
+  if (seen === null) return;
+  pending = { op, version: seen }; $('cOp').textContent = op === 'delete' ? '確認用DBを削除する' : 'バージョンを+1する'; $('cName').textContent = TARGET; $('cVer').textContent = String(seen);
+  $('cNote').textContent = op === 'delete' ? '削除すると、確認用DBのデータはすべてなくなります。' : 'バージョン ' + (seen + 1) + ' になります。この版のアプリは、再読み込みすると開けなくなります。想定バージョン（' + EXPECTED_VERSION + '）ではなくなるため、以後このページでは削除できません。復旧は、手順書の方法1（Macコンソール・ブックマークレット）で削除してから再読み込みです。';
+  $('confirm').hidden = false;
+}
+const RECOVER_DELETE = '復旧：確認ビルドの index.html を再読み込みすると、空のDB（バージョン2）から正常に起動します（元のデータは消えています）。';
+const RECOVER_BUMP = '復旧：この版のアプリは、再読み込みしても「保存領域を使えません」になります。バージョンが想定（' + EXPECTED_VERSION + '）と違うため、このページの削除ボタンは使えません。元に戻すには、手順書の第3節の方法1（Macコンソール、またはブックマークレット）で確認用DBを削除してから、index.html を再読み込みしてください。';
+function execDelete() {
+  setResult('blocked', '削除を要求しました。結果を待っています…');
+  const q = indexedDB.deleteDatabase(TARGET);
+  q.onblocked = () => setResult('blocked', 'blocked（保留中）：他のタブが接続を閉じるのを待っています。これは失敗とは限りません。タブAが versionchange を受け取って接続を閉じれば、続けて success が出ます。success が出るまで、タブAの判定はしないでください。');
+  q.onsuccess = () => { setResult('success', 'success：確認用DBを削除しました。この結果を確認してから、タブAの表示を確認してください。'); $('recover').textContent = RECOVER_DELETE; seen = null; setButtons(false); };
+  q.onerror = () => { setResult('error', 'error：削除に失敗しました（' + ((q.error && q.error.message) || '原因不明') + '）。'); };
+}
+function execBump(v) {
+  setResult('blocked', 'バージョン更新を要求しました。結果を待っています…');
+  const q = indexedDB.open(TARGET, v + 1);
+  q.onupgradeneeded = e => { if (e.oldVersion === 0) { q.transaction.abort(); } }; // DBが存在しないときに、新しく作らない
+  q.onblocked = () => setResult('blocked', 'blocked（保留中）：他のタブが接続を閉じるのを待っています。これは失敗とは限りません。タブAが versionchange を受け取って接続を閉じれば、続けて success が出ます。success が出るまで、タブAの判定はしないでください。');
+  q.onsuccess = () => { q.result.close(); setResult('success', 'success：バージョンを ' + (v + 1) + ' にしました。この結果を確認してから、タブAの表示を確認してください。'); $('recover').textContent = RECOVER_BUMP; seen = null; setButtons(false); };
+  q.onerror = () => { setResult('error', 'error：バージョン更新に失敗しました（' + ((q.error && q.error.message) || '原因不明') + '）。DBは作成していません。'); };
+}
+async function run() {
+  if (!pending) return; const p = pending; hideConfirm(); setButtons(false);
+  try { const now = await readTarget(), pr = problemOf(now); if (pr) { seen = null; setResult('error', 'error：' + pr + '。操作しませんでした。'); return; } if (now.version !== p.version) { seen = null; setResult('error', 'error：確認した後にバージョンが変わっていました（' + p.version + '→' + now.version + '）。もう一度「状態を表示」から行ってください。'); return; } }
+  catch (e) { seen = null; setResult('error', 'error：' + e.message); return; }
+  if (p.op === 'delete') execDelete(); else execBump(p.version);
+}
+$('show').onclick = () => { show(); };
+$('askDelete').onclick = () => ask('delete');
+$('askBump').onclick = () => ask('bump');
+$('doIt').onclick = () => { run(); };
+$('cancel').onclick = () => { hideConfirm(); setButtons(seen !== null); log('やめました'); };
+</script></body></html>
