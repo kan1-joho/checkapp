@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>v1→v2 移行確認（専用DB）</title>
+<style>
+body{font:16px/1.6 -apple-system,sans-serif;margin:16px;max-width:900px}
+button{font-size:16px;padding:10px 14px;margin:4px 6px 4px 0}
+#result{font-size:20px;font-weight:bold;padding:10px;border:2px solid #888}
+pre{white-space:pre-wrap;background:#f2f2f2;padding:8px;font-size:12px;overflow-x:auto}
+iframe{width:100%;height:900px;border:2px solid #888}
+table{border-collapse:collapse;font-size:12px}td,th{border:1px solid #aaa;padding:2px 6px}
+.scroll{overflow-x:auto}
+</style>
+</head>
+<body>
+<h1>v1→v2 移行確認</h1>
+<p>操作するDBは <b><code id="dbname"></code></b> だけです。</p>
+<p>順番：① 状態を確認 → ② v1の24射を作成 → ③ 状態を確認 → ④ v2へ移行 → ⑤ 状態を確認<br>
+<b>②より前に index.html を直接開かないでください</b>（空のv2 DBができます）。</p>
+<div>
+  <button id="check">状態を確認</button>
+  <button id="create" disabled>② v1の24射を作成</button>
+  <button id="migrate" disabled>④ v2へ移行（2B-4のアプリをこのページ内で開く）</button>
+</div>
+<p id="result">未確認</p>
+<h2>確認の記録</h2>
+<pre id="log"></pre>
+<div class="scroll"><table id="rows"></table></div>
+<div id="app"></div>
+<h2>やり直し（必要なときだけ）</h2>
+<p>このテスト用DBだけを削除します。ホーム画面アプリやほかのタブで開いている場合は閉じてください。</p>
+<button id="reset">テスト用DBを削除して最初から</button>
+<span id="confirmBox" hidden><b></b> <button id="resetYes">削除する</button> <button id="resetNo">やめる</button></span>
+<script>
+'use strict';
+const DB = 'kyudo-hit-position-check-migr'; // このページが扱う唯一のDB名（URLなどから変更できない）
+const $ = id => document.getElementById(id);
+$('dbname').textContent = DB;
+$('confirmBox').querySelector('b').textContent = DB + ' を削除しますか？';
+
+// 期待する24射（6名×4射）。中心・円周上（的中）、負の座標（外れ）、位置不明
+const EXPECTED = ['t1','t2','t3','t4','t5','t6'].flatMap((memberId, m) => [
+  { status: 'located', x: 0, y: m / 100 },
+  { status: 'located', x: 1.0, y: 0 },
+  { status: 'located', x: -1.25 - m / 8, y: -0.5 - m / 16 },
+  { status: 'unlocated_miss' },
+].map((s, shotIndex) => ({ id: `test-session:${memberId}:${shotIndex}`, sessionId: 'test-session', memberId, shotIndex, ...s, updatedAt: 1700000000000 + m * 10 + shotIndex })));
+
+const canon = r => JSON.stringify(Object.keys(r).sort().map(k => [k, r[k]]));
+const canonAll = rows => rows.map(canon).sort().join('\n');
+const wait = q => new Promise((res, rej) => { q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); });
+async function sha(text) {
+  if (!(globalThis.crypto && crypto.subtle)) return '（この環境では計算不可）';
+  const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(b)].map(v => v.toString(16).padStart(2, '0')).join('').slice(0, 16);
+}
+
+// バージョンを指定せずに開く。DBがなければ作成を中止して null（確認だけではDBを作らない・移行もしない）
+function openExisting() {
+  return new Promise((res, rej) => {
+    let absent = false;
+    const q = indexedDB.open(DB);
+    q.onupgradeneeded = () => { absent = true; q.transaction.abort(); };
+    q.onsuccess = () => { q.result.onversionchange = () => q.result.close(); res(q.result); };
+    q.onerror = e => { if (absent) { e.preventDefault(); res(null); } else rej(q.error); };
+  });
+}
+
+async function read() {
+  const db = await openExisting();
+  if (!db) return { state: 'none', text: 'DBはまだありません' };
+  try {
+    const stores = [...db.objectStoreNames].sort();
+    const info = { version: db.version, stores, rows: [], indexes: [], meta: 0, members: 0 };
+    if (stores.includes('shots')) {
+      const st = db.transaction('shots').objectStore('shots');
+      info.indexes = [...st.indexNames];
+      info.rows = await wait(st.getAll());
+    }
+    if (stores.includes('meta')) info.meta = await wait(db.transaction('meta').objectStore('meta').count());
+    if (stores.includes('members')) info.members = await wait(db.transaction('members').objectStore('members').count());
+    const old = info.rows.filter(r => r.sessionId === 'test-session');
+    info.old = old; info.others = info.rows.length - old.length;
+    info.match = canonAll(old) === canonAll(EXPECTED);
+    info.hash = await sha(canonAll(old));
+    const v1 = info.version === 1 && stores.join() === 'meta,shots' && info.indexes.length === 0 && info.others === 0;
+    const v2 = info.version === 2 && stores.join() === 'members,meta,shots' && info.indexes.join() === 'byMember';
+    info.state = v1 ? (info.match ? 'v1-ok' : 'v1-ng') : v2 ? (info.match ? 'v2-ok' : 'v2-ng') : 'unknown';
+    info.text = {
+      'v1-ok': 'v1：24射が期待値と全項目一致（移行前）',
+      'v1-ng': 'v1：期待値と一致しません',
+      'v2-ok': 'v2：旧24射が期待値と全項目一致（移行後）',
+      'v2-ng': old.length === 0 ? 'v2：旧データがありません（作成前にアプリを開いた可能性。消失の場合もあるので記録してください）' : 'v2：旧データが期待値と一致しません',
+      unknown: '想定外の構成です',
+    }[info.state];
+    return info;
+  } finally { db.close(); }
+}
+
+function diff(rows) {
+  const got = new Map(rows.map(r => [r.id, r]));
+  const out = EXPECTED.map(e => ({ id: e.id, row: got.get(e.id), ok: got.has(e.id) && canon(got.get(e.id)) === canon(e) }));
+  for (const r of rows) if (!EXPECTED.some(e => e.id === r.id)) out.push({ id: r.id, row: r, ok: false });
+  return out;
+}
+
+function render(info) {
+  $('result').textContent = info.text;
+  $('create').disabled = info.state !== 'none';
+  $('migrate').disabled = info.state !== 'v1-ok';
+  const line = info.state === 'none' ? info.text
+    : `${info.text} / version=${info.version} / stores=${info.stores.join(',')} / index=${info.indexes.join(',') || 'なし'} / 旧データ=${info.old.length}件 / その他の射=${info.others}件 / meta=${info.meta} / members=${info.members} / 旧データのハッシュ=${info.hash}`;
+  $('log').textContent += new Date().toLocaleTimeString('ja-JP') + ' ' + line + '\n';
+  const table = $('rows'); table.textContent = '';
+  if (info.state === 'none') return;
+  const add = (cells, tag) => { const tr = table.insertRow(); for (const c of cells) { const td = document.createElement(tag || 'td'); td.textContent = c; tr.appendChild(td); } };
+  add(['判定', 'id', 'sessionId', 'memberId', 'shotIndex', 'status', 'x', 'y', 'updatedAt', '項目一覧'], 'th');
+  for (const d of diff(info.old)) {
+    const r = d.row || {};
+    add([d.ok ? '一致' : d.row ? '不一致' : '欠落', d.id, r.sessionId, r.memberId, r.shotIndex, r.status, r.x ?? '', r.y ?? '', r.updatedAt, Object.keys(r).sort().join(' ')]);
+  }
+}
+
+async function check() {
+  try { const info = await read(); render(info); return info; }
+  catch (e) { $('result').textContent = '確認できません: ' + (e && e.message || e); $('create').disabled = $('migrate').disabled = true; return null; }
+}
+
+function createV1() {
+  return new Promise((res, rej) => {
+    const q = indexedDB.open(DB, 1);
+    q.onupgradeneeded = e => {
+      if (e.oldVersion !== 0) { q.transaction.abort(); return; }
+      q.result.createObjectStore('shots', { keyPath: 'id' });
+      q.result.createObjectStore('meta', { keyPath: 'key' });
+      for (const r of EXPECTED) q.transaction.objectStore('shots').add(r); // 追加のみ（上書きしない）
+    };
+    q.onsuccess = () => { q.result.close(); res(); };
+    q.onerror = () => rej(q.error);
+  });
+}
+
+function closeApp() { $('app').textContent = ''; }
+
+$('check').onclick = check;
+$('create').onclick = async () => {
+  $('create').disabled = true;
+  const info = await read();
+  if (info.state !== 'none') { render(info); return; }
+  try { await createV1(); } catch (e) { $('log').textContent += '作成に失敗: ' + (e && e.message) + '\n'; }
+  await check();
+};
+$('migrate').onclick = async () => {
+  $('migrate').disabled = true;
+  const info = await read();
+  if (info.state !== 'v1-ok') { render(info); return; }
+  $('log').textContent += new Date().toLocaleTimeString('ja-JP') + ' 移行を開始（index.html を開く）\n';
+  const f = document.createElement('iframe');
+  f.title = '2B-4 移行確認用アプリ'; f.src = 'index.html';
+  f.onload = () => setTimeout(check, 2000);
+  closeApp(); $('app').appendChild(f);
+};
+$('reset').onclick = () => { $('confirmBox').hidden = false; };
+$('resetNo').onclick = () => { $('confirmBox').hidden = true; };
+$('resetYes').onclick = () => {
+  $('confirmBox').hidden = true; closeApp();
+  setTimeout(() => {
+    const q = indexedDB.deleteDatabase(DB);
+    q.onblocked = () => { $('result').textContent = 'ほかの画面が使用中です。閉じると削除されます'; };
+    q.onsuccess = () => { $('log').textContent += 'テスト用DBを削除しました\n'; check(); };
+    q.onerror = () => { $('result').textContent = '削除に失敗しました'; };
+  }, 300);
+};
+</script>
+</body>
+</html>
