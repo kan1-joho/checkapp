@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>書き出し元の準備（専用DB）</title>
+<style>body{font:16px/1.6 -apple-system,sans-serif;margin:16px}button{font-size:16px;padding:10px 14px;margin:4px 6px 4px 0}iframe{width:100%;height:1100px;border:2px solid #888}</style>
+</head>
+<body>
+<h1>書き出し元の準備</h1>
+<p>操作するDBは <code>kyudo-hit-position-check-bk</code> だけです。削除の機能はありません。</p>
+<button id="create">① v1の24射を作成（DBがないときだけ）</button>
+<button id="openApp">② アプリをこのページ内で開く</button>
+<p id="result">未確認</p>
+<div id="app"></div>
+<script>
+'use strict';
+const DB = 'kyudo-hit-position-check-bk';
+const $ = id => document.getElementById(id);
+const rows = ['t1','t2','t3','t4','t5','t6'].flatMap((memberId, m) => [
+  { status: 'located', x: 0, y: m / 100 }, { status: 'located', x: 1, y: 0 },
+  { status: 'located', x: -1.25 - m / 8, y: -0.5 - m / 16 }, { status: 'unlocated_miss' },
+].map((s, shotIndex) => ({ id: `test-session:${memberId}:${shotIndex}`, sessionId: 'test-session', memberId, shotIndex, ...s, updatedAt: 1700000000000 + m * 10 + shotIndex })));
+function create() {
+  return new Promise((res, rej) => {
+    let made = false;
+    const q = indexedDB.open(DB);
+    q.onupgradeneeded = e => {
+      if (e.oldVersion !== 0) return;
+      made = true;
+      // バージョン1として作る（indexedDB.open に版を指定しないと、新規は1になる）
+      q.result.createObjectStore('shots', { keyPath: 'id' }); q.result.createObjectStore('meta', { keyPath: 'key' });
+      for (const r of rows) q.transaction.objectStore('shots').add(r);
+    };
+    q.onsuccess = () => { q.result.close(); res(made); };
+    q.onerror = () => rej(q.error);
+  });
+}
+$('create').onclick = async () => {
+  try { $('result').textContent = (await create()) ? 'v1の24射を作成しました' : 'DBはすでにあります。何も変更していません'; }
+  catch (e) { $('result').textContent = '作成できません: ' + (e && e.message); }
+};
+$('openApp').onclick = () => {
+  const f = document.createElement('iframe'); f.title = 'アプリ'; f.src = 'index.html';
+  $('app').textContent = ''; $('app').appendChild(f);
+};
+</script>
+</body>
+</html>
