@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>DB調査（読み取り専用）</title>
+<style>
+:root { color-scheme: light dark; }
+body { font: 17px/1.6 -apple-system, sans-serif; margin: 0 auto; max-width: 36em; padding: 16px; }
+button { font: inherit; padding: 12px 24px; }
+table { border-collapse: collapse; width: 100%; margin: 8px 0; }
+th, td { border: 1px solid #888; padding: 6px 10px; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+th { width: 45%; font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>DB調査（読み取り専用）</h1>
+<p>DBの有無、バージョン、ストア名、件数だけを調べます。記録の中身は読みません。作成・変更・削除はしません。</p>
+<button id="run">調査を開始</button>
+<h2>調査環境</h2><table id="env"></table>
+<h2>DB情報</h2><table id="info"></table>
+<h2>レコード件数</h2><table id="counts"></table>
+<script>
+'use strict';
+const DB_NAME = 'kyudo-hit-position';
+const TIMEOUT_MS = 15000;
+
+const $ = id => document.getElementById(id);
+function row(table, key, value) {
+  const tr = $(table).insertRow();
+  const th = document.createElement('th'); th.textContent = key; tr.appendChild(th);
+  const td = tr.insertCell(); td.textContent = value;
+  return td;
+}
+function withTimeout(promise) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('時間内に応答がありません')), TIMEOUT_MS);
+    promise.then(v => { clearTimeout(t); resolve(v); }, e => { clearTimeout(t); reject(e); });
+  });
+}
+const describe = e => e ? `${e.name}: ${e.message}` : '不明なエラー';
+
+// 既存のバージョンを指定して開く。アップグレードが起きる場合は必ず中止する。
+function openExisting(version) {
+  return new Promise((resolve, reject) => {
+    let upgradeAttempted = false;
+    let abandoned = false;
+    const timer = setTimeout(() => { abandoned = true; reject(new Error('時間内にDBを開けません')); }, TIMEOUT_MS);
+    const finish = (fn, value) => { clearTimeout(timer); fn(value); };
+    const request = indexedDB.open(DB_NAME, version);
+    request.onupgradeneeded = () => {
+      upgradeAttempted = true;
+      request.transaction.abort(); // 新規作成・バージョン変更を取り消す
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => db.close();
+      if (abandoned || upgradeAttempted) { db.close(); finish(reject, new Error('中止しました')); return; }
+      finish(resolve, db);
+    };
+    request.onerror = event => {
+      event.preventDefault();
+      finish(reject, upgradeAttempted
+        ? new Error('アップグレードが必要と判定されたため中止しました')
+        : request.error);
+    };
+  });
+}
+
+// readonly トランザクションで count() だけを実行する
+function countAll(db, names) {
+  return new Promise((resolve, reject) => {
+    if (names.length === 0) { resolve([]); return; }
+    const tx = db.transaction(names, 'readonly');
+    const results = [];
+    names.forEach((name, i) => {
+      const request = tx.objectStore(name).count();
+      request.onsuccess = () => { results[i] = [name, request.result]; };
+    });
+    tx.oncomplete = () => resolve(results);
+    tx.onabort = () => reject(tx.error || new Error('読み取りが中止されました'));
+  });
+}
+
+async function audit() {
+  for (const id of ['env', 'info', 'counts']) $(id).textContent = '';
+  row('env', '調査対象DB名', DB_NAME);
+  row('env', '調査日時', new Date().toLocaleString('ja-JP'));
+  row('env', 'ページの場所', location.origin === 'null' ? location.protocol : location.origin);
+  const status = row('env', '調査結果の状態', '調査中');
+  const supported = typeof indexedDB !== 'undefined' && indexedDB !== null && typeof indexedDB.databases === 'function';
+  row('env', 'indexedDB.databases()', supported ? '利用できる' : '利用できない');
+  if (!supported) {
+    status.textContent = 'ブラウザが必要なAPIに非対応（DBは開いていません）';
+    return;
+  }
+
+  let found;
+  try {
+    const list = await withTimeout(indexedDB.databases());
+    found = list.find(d => d.name === DB_NAME);
+  } catch (e) {
+    status.textContent = `DBを開けない（一覧を取得できないため開いていません。${describe(e)}）`;
+    return;
+  }
+  if (!found) {
+    row('info', '対象DB', 'DBなし（一覧にありません）');
+    status.textContent = '対象DBなし';
+    return;
+  }
+  row('info', '対象DB', '存在する');
+  row('info', 'DBバージョン（一覧の値）', String(found.version));
+  if (!Number.isInteger(found.version) || found.version < 1) {
+    status.textContent = 'DBを開けない（バージョンが不明なため開いていません）';
+    return;
+  }
+
+  let db;
+  try {
+    db = await openExisting(found.version);
+  } catch (e) {
+    status.textContent = `DBを開けない（${describe(e)}）`;
+    return;
+  }
+  try {
+    const names = [...db.objectStoreNames];
+    row('info', 'DBバージョン（開いた値）', String(db.version));
+    row('info', 'オブジェクトストア名', names.length ? names.join('、') : 'なし');
+    const counts = await withTimeout(countAll(db, names));
+    for (const [name, n] of counts) row('counts', name, `${n}件`);
+    status.textContent = '調査成功';
+  } catch (e) {
+    status.textContent = `読み取り中のエラー（${describe(e)}）`;
+  } finally {
+    db.close();
+  }
+}
+
+$('run').addEventListener('click', async () => {
+  $('run').disabled = true;
+  try { await audit(); } finally { $('run').disabled = false; }
+});
+</script>
+</body>
+</html>
