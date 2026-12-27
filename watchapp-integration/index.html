@@ -2774,22 +2774,43 @@ startApp();
     return;
   }
 
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    status('オフライン準備完了');
-  });
+  const installedApp = window.matchMedia('(display-mode: standalone)').matches ||
+    navigator.standalone === true;
+  const label = installedApp ? 'ホーム画面アプリ' : 'Safari';
+  status(label + '：オフライン準備中');
 
-  window.addEventListener('load', async () => {
+  async function checkOfflineReady() {
     try {
-      await navigator.serviceWorker.register('./sw.js', { scope: './' });
-      await navigator.serviceWorker.ready;
-      status(navigator.serviceWorker.controller
-        ? 'オフライン準備完了'
-        : '登録済み・準備中（オンラインで再読み込み）');
+      const root = new URL('./', location.href);
+      const cachedIndex = await caches.match(new URL('index.html', root).href);
+      const reg = await navigator.serviceWorker.getRegistration('./');
+      const active = !!(reg && reg.active);
+      if (active && cachedIndex) {
+        status(label + '：オフライン準備完了');
+      } else {
+        status(label + '：未完了（' +
+          (!active ? 'Service Worker未起動' : 'アプリ本体未キャッシュ') + '）');
+      }
     } catch (err) {
-      status('オフライン準備失敗');
+      status(label + '：準備状態を確認できません');
+      console.warn('オフライン準備状態の確認に失敗しました', err);
+    }
+  }
+
+  navigator.serviceWorker.addEventListener('controllerchange', checkOfflineReady);
+
+  // loadイベントを待たずに登録を開始する。ホーム画面アプリ自身の領域にキャッシュを作る。
+  (async () => {
+    try {
+      const reg = await navigator.serviceWorker.register('./sw.js', { scope: './' });
+      await navigator.serviceWorker.ready;
+      await checkOfflineReady();
+      if (reg.waiting) status(label + '：更新待ち（オンラインで再読み込み）');
+    } catch (err) {
+      status(label + '：オフライン準備失敗');
       console.warn('オフライン機能の準備に失敗しました', err);
     }
-  });
+  })();
 })();
 </script>
 </body></html>
