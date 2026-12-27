@@ -2764,11 +2764,32 @@ startApp();
 
 </script>
 <script>
-if ('serviceWorker' in navigator && location.protocol === 'https:') {
-  window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js', { scope: './' })
-      .catch(err => console.warn('オフライン機能の準備に失敗しました', err));
+(() => {
+  const build = document.getElementById('build');
+  const base = 'build 2B-5移植版・オフライン検証';
+  const status = text => { if (build) build.textContent = base + ' · ' + text; };
+
+  if (!('serviceWorker' in navigator) || location.protocol !== 'https:') {
+    status('この環境ではオフライン機能を利用できません');
+    return;
+  }
+
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    status('オフライン準備完了');
   });
-}
+
+  window.addEventListener('load', async () => {
+    try {
+      await navigator.serviceWorker.register('./sw.js', { scope: './' });
+      await navigator.serviceWorker.ready;
+      status(navigator.serviceWorker.controller
+        ? 'オフライン準備完了'
+        : '登録済み・準備中（オンラインで再読み込み）');
+    } catch (err) {
+      status('オフライン準備失敗');
+      console.warn('オフライン機能の準備に失敗しました', err);
+    }
+  });
+})();
 </script>
 </body></html>
