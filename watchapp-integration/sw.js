@@ -1,7 +1,7 @@
 'use strict';
 
 const CACHE_PREFIX = 'shot-record-shell-';
-const CACHE_NAME = CACHE_PREFIX + 'v2';
+const CACHE_NAME = CACHE_PREFIX + 'v3';
 const SCOPE_URL = self.registration.scope;
 const INDEX_URL = new URL('index.html', SCOPE_URL).href;
 const MANIFEST_URL = new URL('manifest.webmanifest', SCOPE_URL).href;
@@ -10,15 +10,11 @@ const ICON_URL = new URL('icon.svg', SCOPE_URL).href;
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE_NAME);
-
-    // アプリ本体を最優先で個別に保存する。一括 addAll の失敗で
-    // アプリ本体までキャッシュされない状態を避ける。
     const response = await fetch(INDEX_URL, { cache: 'reload' });
     if (!response.ok) throw new Error('アプリ本体を取得できません: ' + response.status);
     await cache.put(INDEX_URL, response.clone());
     await cache.put(SCOPE_URL, response.clone());
 
-    // manifest とアイコンは補助ファイル。取得失敗で本体のオフライン化を妨げない。
     for (const url of [MANIFEST_URL, ICON_URL]) {
       try {
         const asset = await fetch(url, { cache: 'reload' });
@@ -47,7 +43,16 @@ self.addEventListener('fetch', event => {
   if (url.origin !== self.location.origin || !url.href.startsWith(SCOPE_URL)) return;
 
   if (request.mode === 'navigate') {
+    // 起動・画面遷移はキャッシュを最優先。機内モードでも通信待ちにしない。
     event.respondWith((async () => {
+      return (await caches.match(INDEX_URL)) ||
+        (await caches.match(SCOPE_URL)) ||
+        (await caches.match(request)) ||
+        fetch(request);
+    })());
+
+    // オンライン時だけ、次回起動用に最新HTMLをバックグラウンドで更新する。
+    event.waitUntil((async () => {
       try {
         const response = await fetch(request);
         if (response && response.ok) {
@@ -55,16 +60,7 @@ self.addEventListener('fetch', event => {
           await cache.put(INDEX_URL, response.clone());
           await cache.put(SCOPE_URL, response.clone());
         }
-        return response;
-      } catch (_) {
-        return (await caches.match(request)) ||
-          (await caches.match(INDEX_URL)) ||
-          (await caches.match(SCOPE_URL)) ||
-          new Response('オフライン用データがまだ準備されていません。オンラインで開き直してください。', {
-            status: 503,
-            headers: { 'Content-Type': 'text/plain; charset=utf-8' }
-          });
-      }
+      } catch (_) {}
     })());
     return;
   }
