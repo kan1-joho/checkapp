@@ -21,8 +21,9 @@ self.addEventListener('install', event => {
         if (asset.ok) await cache.put(url, asset);
       } catch (_) {}
     }
+    // 検証用ページでは更新版をすぐ有効化し、次回起動から新しいキャッシュ方式を使う。
+    await self.skipWaiting();
   })());
-  // skipWaiting は呼ばない。利用中の画面を突然切り替えない。
 });
 
 self.addEventListener('activate', event => {
