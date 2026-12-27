@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>DBバックアップ（読み取り専用）</title>
+<style>
+:root { color-scheme: light dark; }
+body { font: 17px/1.6 -apple-system, sans-serif; margin: 0 auto; max-width: 36em; padding: 16px; }
+button, a.dl { font: inherit; padding: 12px 24px; }
+a.dl { display: inline-block; border: 2px solid; border-radius: 8px; font-weight: 700; }
+table { border-collapse: collapse; width: 100%; margin: 8px 0; }
+th, td { border: 1px solid #888; padding: 6px 10px; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+th { width: 45%; font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>DBバックアップ（読み取り専用）</h1>
+<p><strong>このページは読み取り専用で、DBの内容は変更しません。</strong>ボタンを押すと、全レコードを読んでJSONファイルを用意します。</p>
+<p>ファイルには部員の氏名などが含まれます。GitHubなど、他の人が見られる場所に置かないでください。</p>
+<button id="run">バックアップを作成</button>
+<h2>処理結果</h2><table id="info"></table>
+<h2>レコード件数</h2><table id="counts"></table>
+<p id="download"></p>
+<script>
+'use strict';
+const DB_NAME = 'kyudo-hit-position';
+const REQUIRED_STORES = ['members', 'meta', 'shots'];
+const FORMAT = 'kyudo-raw-idb-backup';
+const FORMAT_VERSION = 1;
+const TIMEOUT_MS = 15000;
+
+const $ = id => document.getElementById(id);
+function row(table, key, value) {
+  const tr = $(table).insertRow();
+  const th = document.createElement('th'); th.textContent = key; tr.appendChild(th);
+  const td = tr.insertCell(); td.textContent = value;
+  return td;
+}
+function withTimeout(promise, what) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`${what}が時間内に終わりません`)), TIMEOUT_MS);
+    promise.then(v => { clearTimeout(t); resolve(v); }, e => { clearTimeout(t); reject(e); });
+  });
+}
+
+// ---- DBを開く（バージョンは指定しない。アップグレードは必ず中止する） ----
+function openExisting() {
+  return new Promise((resolve, reject) => {
+    let upgradeAttempted = false;
+    let abandoned = false;
+    const timer = setTimeout(() => { abandoned = true; reject(new Error('時間内にDBを開けません')); }, TIMEOUT_MS);
+    const finish = (fn, value) => { clearTimeout(timer); fn(value); };
+    const request = indexedDB.open(DB_NAME);
+    request.onupgradeneeded = () => {
+      upgradeAttempted = true;
+      request.transaction.abort();
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      db.onversionchange = () => db.close();
+      if (abandoned || upgradeAttempted) { db.close(); finish(reject, new Error('中止しました')); return; }
+      finish(resolve, db);
+    };
+    request.onerror = event => {
+      event.preventDefault();
+      finish(reject, upgradeAttempted ? new Error('DBの作成や更新が必要になるため中止しました') : request.error);
+    };
+  });
+}
+
+// ---- 1つの readonly トランザクションで、全ストアの件数・キー・レコードを読む ----
+function readStores(db, names, withRecords) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(names, 'readonly');
+    const out = names.map(name => {
+      const store = tx.objectStore(name);
+      const s = { name, keyPath: store.keyPath, autoIncrement: store.autoIncrement,
+        indexes: [...store.indexNames].map(n => { const i = store.index(n); return { name: n, keyPath: i.keyPath, unique: i.unique, multiEntry: i.multiEntry }; }) };
+      const count = store.count();
+      count.onsuccess = () => { s.count = count.result; };
+      if (withRecords) {
+        const keys = store.getAllKeys();
+        keys.onsuccess = () => { s.keys = keys.result; };
+        const all = store.getAll();
+        all.onsuccess = () => { s.records = all.result; };
+      }
+      return s;
+    });
+    tx.oncomplete = () => resolve(out);
+    tx.onabort = () => reject(tx.error || new Error('読み取りが中止されました'));
+  });
+}
+
+// ---- JSONで表せない値の扱い ----
+// NaN・±Infinity・-0・undefined・Date は special に場所と種類を記録して元に戻せるようにする。
+// それ以外（Blob、ArrayBuffer、Map など）があれば、不完全な保存を避けるため失敗にする。
+function toJsonSafe(value, path, special, seen) {
+  const mark = (type, extra, placeholder) => { special.push({ path, type, ...extra }); return placeholder; };
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+  if (value === undefined) return mark('undefined', {}, null);
+  if (typeof value === 'number') {
+    if (Object.is(value, -0)) return mark('-0', {}, 0);
+    if (!Number.isFinite(value)) return mark(String(value), {}, null);
+    return value;
+  }
+  const fail = () => { throw new Error(`JSONにそのまま保存できない値があります（場所: ${path.join('.')}）`); };
+  if (typeof value !== 'object') fail();
+  const tag = Object.prototype.toString.call(value);
+  if (tag === '[object Date]') return mark('Date', { time: Number.isNaN(value.getTime()) ? null : value.getTime() }, null);
+  if (seen.has(value)) fail();
+  seen.add(value);
+  let result;
+  if (Array.isArray(value)) {
+    if (Object.keys(value).length !== value.length) fail();
+    result = value.map((v, i) => toJsonSafe(v, [...path, i], special, seen));
+  } else {
+    if (tag !== '[object Object]') fail();
+    result = {};
+    for (const k of Object.keys(value)) {
+      Object.defineProperty(result, k, { value: toJsonSafe(value[k], [...path, k], special, seen), enumerable: true, writable: true, configurable: true });
+    }
+  }
+  seen.delete(value);
+  return result;
+}
+
+// 保存する文字列を読み直し、元の値と一致するかを確かめる
+function same(a, b) {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
+  if (Object.prototype.toString.call(a) !== Object.prototype.toString.call(b)) return false;
+  if (a instanceof Date) return Object.is(a.getTime(), b.getTime());
+  const ka = Object.keys(a), kb = Object.keys(b);
+  return ka.length === kb.length && ka.every(k => Object.prototype.hasOwnProperty.call(b, k) && same(a[k], b[k]));
+}
+function restoreSpecial(root, special) {
+  const values = { 'undefined': undefined, '-0': -0, 'NaN': NaN, 'Infinity': Infinity, '-Infinity': -Infinity };
+  for (const s of special) {
+    let target = root;
+    for (const k of s.path.slice(0, -1)) target = target[k];
+    Object.defineProperty(target, s.path[s.path.length - 1], {
+      value: s.type === 'Date' ? new Date(s.time === null ? NaN : s.time) : values[s.type],
+      enumerable: true, writable: true, configurable: true
+    });
+  }
+  return root;
+}
+
+function buildBackup(dbVersion, stores) {
+  const special = [];
+  const data = {}, keys = {}, schema = {}, counts = {};
+  const original = { data: {}, keys: {} };
+  for (const s of stores) {
+    if (s.records.length !== s.count || s.keys.length !== s.count) throw new Error(`${s.name} の件数が一致しません`);
+    original.data[s.name] = s.records;
+    original.keys[s.name] = s.keys;
+    data[s.name] = toJsonSafe(s.records, ['data', s.name], special, new Set());
+    keys[s.name] = toJsonSafe(s.keys, ['keys', s.name], special, new Set());
+    schema[s.name] = { keyPath: s.keyPath, autoIncrement: s.autoIncrement, indexes: s.indexes };
+    counts[s.name] = s.count;
+  }
+  const text = JSON.stringify({ format: FORMAT, formatVersion: FORMAT_VERSION, createdAt: new Date().toISOString(),
+    dbName: DB_NAME, dbVersion, storeNames: stores.map(s => s.name), counts, schema, keys, data, special }, null, 2);
+
+  const parsed = JSON.parse(text);
+  restoreSpecial(parsed, parsed.special);
+  for (const s of stores) {
+    if (parsed.data[s.name].length !== s.count || !same(parsed.data[s.name], original.data[s.name]) || !same(parsed.keys[s.name], original.keys[s.name])) {
+      throw new Error(`${s.name} の内容がJSONと一致しません`);
+    }
+  }
+  return text;
+}
+
+let url = null;
+function clearDownload() {
+  if (url) URL.revokeObjectURL(url);
+  url = null;
+  $('download').textContent = '';
+}
+
+async function backup() {
+  clearDownload();
+  $('info').textContent = '';
+  $('counts').textContent = '';
+  row('info', '対象DB名', DB_NAME);
+  const status = row('info', '処理結果', '処理中');
+  let db = null;
+  try {
+    if (typeof indexedDB === 'undefined' || !indexedDB || typeof indexedDB.databases !== 'function') {
+      throw new Error('ブラウザが必要なAPIに非対応です（DBは開いていません）');
+    }
+    const found = (await withTimeout(indexedDB.databases(), 'DB一覧の取得')).find(d => d.name === DB_NAME);
+    if (!found) throw new Error('対象DBがありません（DBは作成していません）');
+    db = await openExisting();
+    row('info', 'DBバージョン', String(db.version));
+    const names = [...db.objectStoreNames];
+    const missing = REQUIRED_STORES.filter(n => !names.includes(n));
+    if (missing.length) throw new Error(`想定のストアがありません: ${missing.join('、')}`);
+
+    const stores = await withTimeout(readStores(db, names, true), '読み取り');
+    for (const s of stores) row('counts', s.name, `${s.count}件`);
+    const text = buildBackup(db.version, stores);
+
+    // 読み取り後にもう一度件数を数える
+    const after = await withTimeout(readStores(db, names, false), '件数の再確認');
+    if (after.some((s, i) => s.count !== stores[i].count)) throw new Error('処理中に件数が変わりました');
+
+    const d = new Date(), p = n => String(n).padStart(2, '0');
+    const fileName = `${DB_NAME}-backup-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}.json`;
+    url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.className = 'dl'; a.href = url; a.download = fileName; a.textContent = 'JSONファイルをダウンロード';
+    $('download').append(a);
+    row('info', 'ファイル名', fileName);
+    status.textContent = '作成成功（件数と内容の一致を確認）。下のボタンで保存してください';
+  } catch (e) {
+    clearDownload();
+    status.textContent = `失敗：バックアップは作成していません（${e && e.message ? e.message : '不明なエラー'}）`;
+  } finally {
+    if (db) db.close();
+  }
+}
+
+$('run').addEventListener('click', async () => {
+  $('run').disabled = true;
+  try { await backup(); } finally { $('run').disabled = false; }
+});
+</script>
+</body>
+</html>
